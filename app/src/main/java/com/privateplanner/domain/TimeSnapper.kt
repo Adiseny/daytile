@@ -34,22 +34,10 @@ object TimeSnapper {
         return Math.round(deltaPx / hourHeightPx * MinutesPerHour / SnapMinutes) * SnapMinutes
     }
 
-    fun defaultDurationForStart(startMinutes: Int, nextStartMinutes: Int?): Int {
-        val remaining = MinutesPerDay - startMinutes
-        val defaultDuration = DefaultDurationMinutes.coerceAtMost(remaining).coerceAtLeast(MinimumDurationMinutes)
-        return capDurationAtNextStart(startMinutes, defaultDuration, nextStartMinutes)
-    }
-
-    fun capDurationAtNextStart(
-        startMinutes: Int,
-        durationMinutes: Int,
-        nextStartMinutes: Int?
-    ): Int {
-        val gapToNext = nextStartMinutes
-            ?.takeIf { it > startMinutes }
-            ?.let { it - startMinutes }
-            ?: return durationMinutes
-        return durationMinutes.coerceAtMost(gapToNext.coerceAtLeast(MinimumDurationMinutes))
+    fun defaultDurationForStart(startMinutes: Int, nextStartMinutes: Int?, previousDuration: Int? = null): Int {
+        val duration = maxOf(MinimumDurationMinutes, minOf(previousDuration ?: DefaultDurationMinutes, MinutesPerDay - startMinutes))
+        if (nextStartMinutes == null || nextStartMinutes <= startMinutes) return duration
+        return minOf(duration, maxOf(nextStartMinutes - startMinutes, MinimumDurationMinutes))
     }
 
     fun clampStart(startMinutes: Int, durationMinutes: Int): Int {

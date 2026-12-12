@@ -108,7 +108,7 @@ class PlannerWeekTest : PlannerTestHost() {
         main {
             assertSame(before, weekTile("After"))
             assertSame(columns, before.columns)
-            assertTrue(before.contentDescription.startsWith("After,"))
+            assertTrue(before.createAccessibilityNodeInfo().contentDescription.startsWith("After,"))
         }
         assertEquals(area, bounds(before))
     }
@@ -131,6 +131,7 @@ class PlannerWeekTest : PlannerTestHost() {
             val scroll = view.parent as View
             assertEquals(Math.round(WeekFirstHour * view.hourPx), scroll.scrollY)
             assertEquals(7, heads().size)
+            assertTrue(heads().all { it.width > 0 && it.height > 0 })
             assertEquals(1, heads().count { it.contentDescription.startsWith("Open today") })
             val today = LocalDate.now().dayOfWeek.value - 1
             assertEquals(today, view.today)
@@ -193,6 +194,7 @@ class PlannerWeekTest : PlannerTestHost() {
         await { main { screen.descendants().filterIsInstance<WeekTile>().count() == 1 && (weekTile("Next week's").parent as View).translationX == 0f } }
         main {
             assertEquals(7, heads().size)
+            assertTrue(heads().all { it.width > 0 && it.height > 0 })
             assertTrue(heads().none { it.contentDescription.startsWith("Open today") })
             assertEquals(0f, (heads()[0].parent as View).translationX)
         }
@@ -273,9 +275,9 @@ class PlannerWeekTest : PlannerTestHost() {
             assertFalse(haptics.contains(android.view.HapticFeedbackConstants.LONG_PRESS))
             assertEquals(3, haptics.size)
             val tile = weekTile("Stretch")
-            assertEquals(105, tile.shownDuration)
+            assertEquals(105, tile.displayedDurationMinutes)
             assertNull(week().active)
-            assertTrue(tile.contentDescription.contains("10:00 to 11:45"))
+            assertTrue(tile.createAccessibilityNodeInfo().contentDescription.contains("10:00 to 11:45"))
             assertTrue(tile.performAccessibilityAction(ShortenAction, null))
         }
         await { stored(other).any { it.title == "Stretch" && it.durationMinutes == 90 } }
@@ -503,7 +505,7 @@ class PlannerWeekTest : PlannerTestHost() {
         awaitWeekTile("Spoken")
         main {
             val tile = weekTile("Spoken")
-            assertTrue(tile.contentDescription.contains("10:00 to 11:00"))
+            assertTrue(tile.createAccessibilityNodeInfo().contentDescription.contains("10:00 to 11:00"))
             assertTrue(tile.performAccessibilityAction(NextDayAction, null))
         }
         await { stored(other + 1).any { it.title == "Spoken" && it.startMinutes == 600 } }

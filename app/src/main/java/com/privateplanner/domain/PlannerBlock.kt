@@ -3,8 +3,8 @@ package com.privateplanner.domain
 import java.time.LocalDate
 
 // A title edit leaves every overlap column in place, in either view.
-internal fun sameBlockTimes(before: List<PlannerBlock>?, after: List<PlannerBlock>): Boolean {
-    if (before == null || before.size != after.size) return false
+internal fun sameBlockTimes(before: List<PlannerBlock>, after: List<PlannerBlock>): Boolean {
+    if (before.size != after.size) return false
     for (index in after.indices) {
         val a = before[index]
         val b = after[index]

@@ -62,7 +62,7 @@ class WeekTileRenderingTest : PlannerTestHost() {
             val tile = screen.descendants().filterIsInstance<WeekTile>().first { it.block.title == "A title that wraps gyp" }
             val original = tile.block
             for (duration in 20..180 step 5) {
-                tile.bind(original.copy(durationMinutes = duration), tile.columns, tile.day)
+                tile.bind(original.copy(durationMinutes = duration), tile.columns)
                 val before = image(tile)
                 val title = tile.title
                 val down = SystemClock.uptimeMillis()
@@ -82,7 +82,7 @@ class WeekTileRenderingTest : PlannerTestHost() {
                     tile.cancelGesture(); before.recycle(); held.recycle()
                 }
             }
-            tile.bind(original, tile.columns, tile.day)
+            tile.bind(original, tile.columns)
         }
     }
 
@@ -105,7 +105,7 @@ class WeekTileRenderingTest : PlannerTestHost() {
                 val at = y + main { (duration - 30) / 60f * week.hourPx }
                 touch(down, MotionEvent.ACTION_MOVE, intArrayOf(0), x, floatArrayOf(at))
                 main {
-                    assertEquals(duration, tile.shownDuration)
+                    assertEquals(duration, tile.displayedDurationMinutes)
                     val preview = image(tile)
                     val fresh = WeekTile(activity, screen, week, tile.block.copy(durationMinutes = duration), tile.columns, tile.day)
                     fresh.layout(0, 0, tile.width, tile.height)

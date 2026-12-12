@@ -264,12 +264,10 @@ internal open class PlannerScreen(
                 zoomAroundDay(viewModel.weekHome)
                 settleZoom(if (modeWeek) 1f else 0f)
             }
-            onBackChanged.run()
         } else if (from != date) {
             if (modeWeek && from != null && from.weekStart() == date.weekStart()) {
                 // Another day of the week on show: nothing moves.
                 shownDate = date
-                onBackChanged.run()
             } else if (slideDirection != 0 && !slideWon && date == slideDate) {
                 // The swipe under way was heading here, and its blocks are in place already.
                 winSlide(true)
@@ -382,12 +380,10 @@ internal open class PlannerScreen(
 
     // --- Sheets ---------------------------------------------------------------------
 
-    private fun block(id: Long): PlannerBlock? = viewModel.blocks.firstOrNull { it.id == id }
-
     // A rename or actions sheet exists only while its block does.
     private fun showSheet(typed: String?, month: java.time.YearMonth?) {
         val sheet = viewModel.sheet?.takeIf {
-            it.kind == PlannerSheet.Create || it.kind == PlannerSheet.Date || block(it.value) != null
+            it.kind == PlannerSheet.Create || it.kind == PlannerSheet.Date || viewModel.block(it.value) != null
         }
         if (sheet !== shownSheet || (sheet != null && sheetContent == null)) {
             val row = sheetContent as? InputSheet
@@ -407,7 +403,7 @@ internal open class PlannerScreen(
         }
         when (val content = sheetContent) {
             is InputSheet -> content.setError(viewModel.sheetError)
-            is ActionsSheet -> block(sheet!!.value)?.let { content.bind(it) }
+            is ActionsSheet -> viewModel.block(sheet!!.value)?.let { content.bind(it) }
             is DateSheet -> content.setReminders(viewModel.remindersOn)
         }
     }
@@ -424,7 +420,7 @@ internal open class PlannerScreen(
             }
             PlannerSheet.Rename -> {
                 title = "Rename block"
-                InputSheet(context, palette, block(sheet.value)!!.title, "Rename", { viewModel.renameBlock(it) })
+                InputSheet(context, palette, viewModel.block(sheet.value)!!.title, "Rename", { viewModel.renameBlock(it) })
             }
             PlannerSheet.Actions -> {
                 title = "Block actions"
@@ -965,7 +961,7 @@ internal open class PlannerScreen(
     override val scrollPx: Int
         get() = scrollTarget?.let { initialScroll(it, resources.displayMetrics.heightPixels) } ?: scroll.scrollY
 
-    override val weekScrollPx: Int get() = weekScroll.scrollY
+    override val weekScrollPx: Int get() = if (weekAtFirstHour) Math.round(WeekFirstHour * week.hourPx) else weekScroll.scrollY
 
     override val viewportHeightPx: Int get() = scroll.height
 
@@ -1026,11 +1022,11 @@ internal open class PlannerScreen(
 
     // Only for a block of the selected day: one arriving or leaving is not to be acted on.
     override fun onBlockTap(id: Long) {
-        if (block(id) != null) viewModel.openActions(id)
+        if (viewModel.block(id) != null) viewModel.openActions(id)
     }
 
     override fun onBlockRename(id: Long) {
-        if (block(id) != null) viewModel.openRename(id)
+        if (viewModel.block(id) != null) viewModel.openRename(id)
     }
 
     override fun onBlockDelete(id: Long) = deleteBlock(id)
@@ -1083,10 +1079,8 @@ internal open class PlannerScreen(
     override fun onBlockMove(block: PlannerBlock, day: Int, startMinutes: Int): Boolean =
         viewModel.moveBlock(block, weekDate(day), startMinutes)
 
-    override fun onBlockResize(block: PlannerBlock, durationMinutes: Int): Boolean {
+    override fun onBlockResize(block: PlannerBlock, durationMinutes: Int): Boolean =
         viewModel.resizeBlock(block, durationMinutes)
-        return true
-    }
 
     // The week, scrolling. It opens with its first hour at the top, placed in the layout
     // after it is shown.

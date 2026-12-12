@@ -24,18 +24,13 @@ private fun channel(value: Float): Int = (value.coerceAtLeast(0f).coerceAtMost(1
 
 internal fun withAlpha(colour: Int, alpha: Float): Int = (colour and 0x00FFFFFF) or (channel(alpha) shl 24)
 
-// Source over, on the stored (gamma-encoded) values.
-internal fun compositeOver(foreground: Int, background: Int): Int {
-    val fgA = (foreground ushr 24) / 255f
-    val bgA = (background ushr 24) / 255f
-    val a = fgA + bgA * (1f - fgA)
-    fun mix(shift: Int): Int {
-        if (a == 0f) return 0
-        val fg = (foreground ushr shift and 0xFF) / 255f
-        val bg = (background ushr shift and 0xFF) / 255f
-        return channel((fg * fgA + bg * bgA * (1f - fgA)) / a)
-    }
-    return (channel(a) shl 24) or (mix(16) shl 16) or (mix(8) shl 8) or mix(0)
+// Source over the always-opaque paper, on the stored (gamma-encoded) values.
+internal fun compositeOnPaper(foreground: Int, paper: Int): Int {
+    val alpha = foreground ushr 24
+    val inverse = 255 - alpha
+    fun mix(shift: Int): Int =
+        (((foreground ushr shift and 0xFF) * alpha + (paper ushr shift and 0xFF) * inverse + 127) / 255)
+    return 0xFF000000.toInt() or (mix(16) shl 16) or (mix(8) shl 8) or mix(0)
 }
 
 private fun linear(channel: Int): Double {

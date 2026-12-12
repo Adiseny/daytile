@@ -340,20 +340,19 @@ class PlannerRepositoryTest {
     }
 
     @Test
-    fun aWeekIsReadInTheOrderOfItsDaysAndStopsAtItsSunday() {
-        val dao = FakePlannerBlockDao(
-            listOf(
-                entity(1, "2026-10-11", "Sunday", 9 * 60, 60),
-                entity(2, "2026-10-05", "Monday late", 18 * 60, 60),
-                entity(3, "2026-10-05", "Monday early", 7 * 60, 60),
-                entity(4, "2026-10-12", "Next week", 9 * 60, 60),
-                entity(5, "2026-10-04", "Last week", 9 * 60, 60)
-            )
-        )
-
-        val week = PlannerRepository(dao).getBlocksForWeek(LocalDate.of(2026, 10, 5))
-
-        assertEquals(listOf(3L, 2L, 1L), week.map { it.id })
+    fun creatingATaskUsesOnlyTheNextStartOnItsOwnDay() {
+        val dao = FakePlannerBlockDao(listOf(
+            entity(1, "2026-10-11", "Sunday", 9 * 60, 60),
+            entity(2, "2026-10-05", "Monday late", 18 * 60, 60),
+            entity(3, "2026-10-05", "Monday early", 7 * 60, 60),
+            entity(4, "2026-10-12", "Next week", 9 * 60, 60),
+            entity(5, "2026-10-04", "Last week", 9 * 60, 60)
+        ))
+        val repository = PlannerRepository(dao)
+        val monday = LocalDate.of(2026, 10, 5)
+        assertEquals(PlannerWriteResult.Success, repository.createBlock(monday, 8 * 60 + 30, "Break"))
+        assertEquals(60, dao.inserted.single().durationMinutes)
+        assertEquals(listOf(3L, dao.inserted.single().id, 2L), repository.getBlocksForDate(monday).map { it.id })
     }
 
     @Test
@@ -668,10 +667,6 @@ class PlannerRepositoryTest {
             }
             return updated
         }
-
-        override fun getBlocksForDays(firstEpochDay: Long, endEpochDay: Long): List<PlannerBlock> =
-            blocks.filter { it.date.toEpochDay() >= firstEpochDay && it.date.toEpochDay() < endEpochDay }
-                .sortedWith(compareBy<PlannerBlock> { it.date.toEpochDay() }.thenBy { it.startMinutes }.thenBy { it.id })
 
         override fun moveBlock(block: PlannerBlock, toEpochDay: Long, startMinutes: Int, durationMinutes: Int): Int {
             var updated = 0

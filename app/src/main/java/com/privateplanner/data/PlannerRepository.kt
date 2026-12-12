@@ -32,11 +32,6 @@ class PlannerRepository(
         return dao.getBlocksForDate(date.toEpochDay())
     }
 
-    // Seven days from the first, in order: the days themselves, then each day's blocks.
-    fun getBlocksForWeek(first: LocalDate): List<PlannerBlock> {
-        return dao.getBlocksForDays(first.toEpochDay(), first.toEpochDay() + 7)
-    }
-
     // Snapping and clamping below always yield a valid time, so only restoring a
     // stored block needs an explicit range check.
     fun createBlock(date: LocalDate, startMinutes: Int, title: String): Int {
@@ -47,15 +42,7 @@ class PlannerRepository(
             dao.withTransaction transaction@{
                 val nextStart = dao.getNextStartMinutes(dateKey, start)
                 val previousDuration = dao.getLatestPreviousDurationForTitle(normalizedTitle, dateKey, start)
-                val preferredDuration = if (previousDuration != null) {
-                    TimeSnapper.capDurationAtNextStart(
-                        startMinutes = start,
-                        durationMinutes = TimeSnapper.clampDuration(start, previousDuration),
-                        nextStartMinutes = nextStart
-                    )
-                } else {
-                    TimeSnapper.defaultDurationForStart(start, nextStart)
-                }
+                val preferredDuration = TimeSnapper.defaultDurationForStart(start, nextStart, previousDuration)
                 // A legacy boundary may round up: query the entire interval we will save.
                 val duration = TimeSnapper.snapDurationToNearest(preferredDuration)
                 val fittedDuration = overlapPolicy(date, start, start + duration, 0)

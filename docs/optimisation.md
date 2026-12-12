@@ -1,3 +1,44 @@
+# Planner performance and large text — 12 December 2026
+
+Day and week views reuse visible tiles, gesture handling and cached dates.
+The planner formats spoken descriptions when Android requests them. A successful
+move or resize within a day skips the second database read when the saved time
+matches the preview. Rejected edits restore the stored times.
+
+The timeline fits two-digit hours inside the gutter and keeps the current time on
+one line. Both fixes were checked in light and dark colours at 720 × 1280, 240 dpi
+and font scale 2.0. The database schema and storage per task are unchanged.
+
+## Measurements
+
+Medians on an Android 17 Pixel 9 Pro XL emulator with a 400 × 900 dp viewport,
+four warm-ups and seven samples. The baseline includes the initial rendering
+changes and large-text fixes. The crowded week contains 7,056 tasks.
+
+| Operation | Baseline | Updated |
+| --- | ---: | ---: |
+| Build and lay out a crowded week | 70.54 ms | 46.42 ms |
+| Update the week after a half-hour scroll | 1.012 ms | 0.556 ms |
+| Swap a crowded day, draw it and swap back | 19.77 ms | 18.26 ms |
+| Prepare and draw the grid and time badge | 1.127 ms | 0.464 ms |
+| Open the calendar | 1.262 ms | 0.752 ms |
+| Change month | 0.492 ms | 0.098 ms |
+| Read a week with three days cached | 4.07 ms | 2.22 ms |
+
+The unsigned APK is 153,244 bytes, down from 154,504 bytes at the baseline
+and 153,392 bytes at `cd76df5`.
+
+All 79 unit tests and 102 Android tests passed. All 28 comparison images matched
+byte for byte. The minified build retained a task after creation, a move and a
+resize, with a force-stop and restart after each step. Release lint reported
+zero errors and 27 warnings. Privacy and shrinking checks passed.
+
+# Rendering preference — 11 November 2026
+
+Keep the continuous translucent header fade, including scrolling time markings beneath
+it. The current-time line stays above tiles in both day and week views so it remains an
+obvious time reference. Preserve these presentation choices when optimising the drawing.
+
 # Release 1.6.3 — 7 November 2026
 
 Version code 18 is signed with the same certificate as v1.6.2:

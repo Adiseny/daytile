@@ -4,12 +4,14 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Rect
 import android.os.Bundle
 import android.util.LongSparseArray
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
+import com.privateplanner.domain.BlockLayout
 import com.privateplanner.domain.BlockLayouts
 import com.privateplanner.domain.OverlapLayoutCalculator
 import com.privateplanner.domain.OverlapPolicy
@@ -49,27 +51,45 @@ internal interface TimelineHost : EdgeScrollHost {
     fun onShowWeek()
 }
 
-// The 48 label layouts, measured once. Layout depends only on text, size, density and font
-// scale, so layouts measured on the launch warm-up thread draw exactly as ones measured
-// on the main thread.
+// System clock digits have no spans or line breaks. Cache their actual advances
+// and font metrics instead of building a paragraph for every time marking.
+internal class Hours(private val paint: Paint, step: Int, private val offset: Int = 0) {
+    private val labels = Array(1440 / step) { TimeFormatter.time(it * step + offset) }
+    private val widths = IntArray(labels.size) { ceil(paint.measureText(labels[it])).toInt() }
+    val widest = widths.maxOrNull()!!
+    private val metrics = paint.fontMetricsInt
+    val halfHeight = (metrics.descent - metrics.ascent) / 2f
+    private val baseline = halfHeight - metrics.descent
+
+    fun draw(canvas: Canvas, index: Int, right: Float, centre: Float, colour: Int) {
+        paint.color = colour
+        canvas.drawText(labels[index], right - widths[index], centre + baseline, paint)
+    }
+
+    fun drawGrid(canvas: Canvas, density: Float, first: Int, last: Int, hidden: Int?, colour: Int) {
+        val scale = min(1f, (TimelineGutter - 12f) * density / widest)
+        val right = (TimelineGutter - 8f) * density / scale
+        val hourHeight = HourHeight * density / scale
+        canvas.save()
+        canvas.scale(scale, scale)
+        for (i in first..last) {
+            if (hidden == i * 60 + offset) continue
+            val centre = if (offset != 0) (i + 0.5f) * hourHeight else max(i * hourHeight, HourLabelHeight * density / (2 * scale))
+            draw(canvas, i, right, centre, colour)
+        }
+        canvas.restore()
+    }
+}
+
 private class GridLabels(context: Context) {
     val density = context.resources.displayMetrics.density
     val fontScale = context.resources.configuration.fontScale
-    private val hourPaint = context.textPaint(16f, 600)
-    private val halfHourPaint = context.textPaint(12f, 600)
-    val hours = List(24) { textBlock(TimeFormatter.time(it * 60), hourPaint, 0f, Unbounded) }
-    val halfHours = List(24) { textBlock(TimeFormatter.time(it * 60 + 30), halfHourPaint, 0f, Unbounded) }
-
-    fun fits(context: Context): Boolean =
-        density == context.resources.displayMetrics.density && fontScale == context.resources.configuration.fontScale
+    val hours = Hours(context.textPaint(16f, 600), 60)
+    val halves = Hours(context.textPaint(12f, 600), 60, 30)
 }
 
-@Volatile
-private var preparedGridLabels: GridLabels? = null
+@Volatile private var preparedGridLabels: GridLabels? = null
 
-// Runs on the launch warm-up thread, so the first frame draws the labels instead of
-// laying them out on the main thread. The day asks for them only as it first draws, by
-// when they are ready, and measures its own if the density or font scale differ.
 internal fun Context.prepareGridLabels() {
     preparedGridLabels = GridLabels(this)
 }
@@ -97,12 +117,91 @@ internal fun centredTouchTop(top: Float, contentHeight: Float): Float {
 }
 
 private val NoBlocks = LongArray(0)
+private val TileLayoutParams = ViewGroup.LayoutParams(0, 0)
+
+// A day and a week column use the same window. Keep its assignments and scroll
+// bounds with the tiles so that swapping days never has to rebind the arriving day.
+internal class TileWindow<T : BlockTile>(val day: Int = -1) : LongSparseArray<T>(0) {
+    var blocks: List<PlannerBlock> = Collections.emptyList()
+    var layouts = BlockLayouts.Empty
+    var start = 0
+    var end = -1
+    var shift = 0f
+    var longTitles = false
+
+    override fun clear() {
+        super.clear()
+        blocks = Collections.emptyList()
+        layouts = BlockLayouts.Empty
+        shift = 0f
+    }
+}
+
+internal abstract class TileLayer<T : BlockTile>(context: Context) : ViewGroup(context) {
+    protected abstract fun create(block: PlannerBlock, columns: BlockLayout, day: Int): T
+    abstract fun place(tile: T)
+    protected abstract fun held(id: Long): Boolean
+
+    // Data edits reconcile by ID. Scrolling skips all blocks already in both
+    // windows, including long blocks which began before either window.
+    fun sync(tiles: TileWindow<T>, blocks: List<PlannerBlock>, start: Int, end: Int) {
+        val changed = tiles.blocks !== blocks
+        if (!changed && start == tiles.start && end == tiles.end) return
+        if (changed) {
+            if (!sameBlockTimes(tiles.blocks, blocks)) tiles.layouts = OverlapLayoutCalculator.calculate(blocks)
+            tiles.blocks = blocks
+        }
+        var added = false
+        val empty = tiles.size() == 0
+        for (block in blocks) {
+            if (block.startMinutes > end || block.endMinutes < start) {
+                if (!changed || !held(block.id)) continue
+            } else if (!changed && block.startMinutes <= tiles.end && block.endMinutes >= tiles.start) continue
+            val tile = if (empty) null else tiles[block.id]
+            if (tile != null) {
+                tile.retained = changed
+                if (changed) tile.bind(block, tiles.layouts[block.id]!!)
+            } else {
+                val child = create(block, tiles.layouts[block.id]!!, tiles.day)
+                child.retained = !empty && changed
+                if (tiles.shift != 0f) child.translationX = tiles.shift
+                tiles.put(block.id, child)
+                // The day's current-time badge remains its last child.
+                val index = if (tiles.day < 0) childCount - 1 else -1
+                addViewInLayout(child, index, TileLayoutParams, true)
+                if (width != 0) place(child)
+                added = true
+            }
+        }
+        tiles.start = start
+        tiles.end = end
+        // valueAt compacts on the first access after a deletion. Defer all
+        // deletions so that even a large jump only compacts the array once.
+        var stale: ArrayList<T>? = null
+        if (!empty) for (index in 0 until tiles.size()) {
+            val tile = tiles.valueAt(index)
+            val block = tile.block
+            if (tile.retained) tile.retained = false
+            else if (changed || ((block.startMinutes > end || block.endMinutes < start) && !held(block.id))) {
+                (stale ?: ArrayList<T>().also { stale = it }).add(tile)
+            }
+        }
+        if (stale != null) for (tile in stale) {
+            tiles.remove(tile.block.id)
+            removeViewInLayout(tile)
+        }
+        if (added || stale != null) invalidate()
+    }
+}
+
+// Half an hour of lead on each side, renewed at half-hour boundaries.
+internal fun windowStart(scroll: Int, hour: Float) = (max(scroll, 0) / hour * 2).toInt() * 30 - 30
 
 // The whole day: the grid and its labels, one view per block, and the current time. It is
 // as tall as the day and sits in the scroll view; scrolling re-draws nothing. While the
 // day is changing a second day's blocks stand beside the selected day's: the day arriving
 // or, once that is the selected one, the day leaving.
-internal class DayView(context: Context, private val host: TimelineHost) : ViewGroup(context) {
+internal class DayView(context: Context, private val host: TimelineHost) : TileLayer<TimeBlockView>(context) {
     private val density = resources.displayMetrics.density
     private val hourPx = HourHeight * density
     private val topPx = Math.round(TimelineTopClearance * density)
@@ -116,19 +215,12 @@ internal class DayView(context: Context, private val host: TimelineHost) : ViewG
     private val halfHourPath = Path()
     private val quarterPath = Path()
     private val fiveMinutePath = Path()
-    private var tiles = LongSparseArray<TimeBlockView>()
+    private var tiles = TileWindow<TimeBlockView>()
+    private var otherTiles = TileWindow<TimeBlockView>()
     private val nowBadge = NowBadge(context)
-    private var blocks: List<PlannerBlock> = Collections.emptyList()
-    private var layouts: BlockLayouts = BlockLayouts.Empty
-    private var otherTiles = LongSparseArray<TimeBlockView>()
-    private var otherBlocks: List<PlannerBlock> = Collections.emptyList()
-    private var otherLayouts: BlockLayouts = BlockLayouts.Empty
+    private val labelClip = Rect()
     private var paired = false
-    // How far each day's blocks stand from their place.
-    private var shift = 0f
-    private var otherShift = 0f
-    private var windowStart = Int.MIN_VALUE
-    private var windowHeight = 0
+
     // Kept through a dense day's windowing while its gesture runs.
     var activeBlockId = 0L
 
@@ -153,7 +245,7 @@ internal class DayView(context: Context, private val host: TimelineHost) : ViewG
     private fun carryBounds() {
         earliestLifted = TimeSnapper.MinutesPerDay
         latestLifted = 0
-        for (block in blocks) if (isLifted(block.id)) {
+        for (block in tiles.blocks) if (isLifted(block.id)) {
             earliestLifted = min(earliestLifted, block.startMinutes)
             latestLifted = max(latestLifted, block.endMinutes)
         }
@@ -245,16 +337,13 @@ internal class DayView(context: Context, private val host: TimelineHost) : ViewG
     fun paletteChanged() {
         invalidate()
         nowBadge.invalidate()
-        for (index in 0 until tiles.size()) tiles.valueAt(index).paletteChanged()
-        for (index in 0 until otherTiles.size()) otherTiles.valueAt(index).paletteChanged()
+        for (index in 0 until tiles.size()) tiles.valueAt(index).invalidate()
+        for (index in 0 until otherTiles.size()) otherTiles.valueAt(index).invalidate()
     }
 
     fun setBlocks(value: List<PlannerBlock>) {
-        if (blocks === value) return
-        // A title edit leaves every column in place.
-        val moved = !sameBlockTimes(blocks, value)
-        if (moved) layouts = OverlapLayoutCalculator.calculate(value)
-        blocks = value
+        if (tiles.blocks === value) return
+        update(tiles, value)
         // A lifted block that is no longer of this day is no longer lifted.
         if (hasLifted) {
             var kept = 0
@@ -264,77 +353,32 @@ internal class DayView(context: Context, private val host: TimelineHost) : ViewG
                 kept = 0
                 for (block in value) if (isLifted(block.id)) ids[kept++] = block.id
                 setLifted(ids)
-            } else if (moved) carryBounds()
+            } else carryBounds()
         }
-        syncTiles()
     }
 
     fun cancelGesture() {
         for (index in 0 until tiles.size()) tiles.valueAt(index).cancelGesture()
     }
 
-    // Small days keep every tile. Dense days keep only those near the viewport, including
-    // long tiles crossing it and any tile with a gesture in progress.
-    private fun viewportHeight(): Int = host.viewportHeightPx.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+    override fun create(block: PlannerBlock, columns: BlockLayout, day: Int) =
+        TimeBlockView(context, host, this, block, columns)
 
-    // Half an hour of lead on either side, updated at half-hour boundaries. Ordinary
-    // scroll frames calculate one integer instead of allocating a new range each time.
-    private fun visibleStart(): Int = (max(host.scrollPx - topPx, 0) / hourPx * 2).toInt() * 30 - 30
+    override fun held(id: Long) = id == activeBlockId || isLifted(id)
 
-    private fun syncTiles() {
-        windowHeight = viewportHeight()
-        windowStart = sync(blocks, layouts, tiles, shift)
-    }
-
-    // One day's tiles made to match its blocks. Answers where a dense day's window starts.
-    private fun sync(blocks: List<PlannerBlock>, layouts: BlockLayouts, tiles: LongSparseArray<TimeBlockView>, shift: Float): Int {
-        val dense = blocks.size > 64
-        val windowStart = if (dense) visibleStart() else Int.MIN_VALUE
-        val end = if (dense) windowStart + ceil(viewportHeight() / hourPx * 60).toInt() + 90 else Int.MAX_VALUE
-        for (block in blocks) {
-            if (dense && block.startMinutes > end && activeBlockId == 0L && !hasLifted) break
-            if (dense && block.id != activeBlockId && !isLifted(block.id) &&
-                (block.endMinutes < windowStart || block.startMinutes > end)
-            ) continue
-            val columns = layouts[block.id]!!
-            val tile = tiles[block.id]
-            if (tile != null) {
-                tile.retained = true
-                tile.bind(block, columns)
-            } else {
-                TimeBlockView(context, host, this, block, columns).also {
-                    it.retained = true
-                    it.translationX = shift
-                    tiles.put(block.id, it)
-                    addView(it, childCount - 1)
-                }
-            }
-        }
-        // Do not clone both sparse-array buffers or search the clone for every kept
-        // tile. Collect removals first: valueAt() compacts after a remove, so deleting
-        // during this scan would copy the remaining tiles once per removed child.
-        var stale: ArrayList<TimeBlockView>? = null
-        for (index in 0 until tiles.size()) {
-            val tile = tiles.valueAt(index)
-            if (tile.retained) tile.retained = false
-            else (stale ?: ArrayList<TimeBlockView>().also { stale = it }).add(tile)
-        }
-        for (tile in stale ?: return windowStart) {
-            tiles.remove(tile.block.id)
-            removeView(tile)
-        }
-        // Adding/removing a child already requests layout. Existing tiles place only
-        // themselves when their geometry changes; scrolling needs no whole-screen layout.
-        return windowStart
+    private fun update(window: TileWindow<TimeBlockView>, blocks: List<PlannerBlock>) {
+        if (window.blocks !== blocks) window.longTitles = blocks.any { heightForMinutes(it.durationMinutes) >= LongTitlePinMinHeight }
+        if (blocks.size <= 64) return sync(window, blocks, 0, TimeSnapper.MinutesPerDay)
+        val start = windowStart(host.scrollPx - topPx, hourPx)
+        val height = host.viewportHeightPx.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+        sync(window, blocks, start, start + ceil(height / hourPx * 60).toInt() + 90)
     }
 
     // --- A second day beside the selected one, while the day changes ------------------
 
     fun openOther(value: List<PlannerBlock>) {
-        otherBlocks = value
-        otherLayouts = OverlapLayoutCalculator.calculate(value)
         paired = true
-        sync(value, otherLayouts, otherTiles, otherShift)
+        update(otherTiles, value)
         // Drawn again once, for the clip below.
         invalidate()
     }
@@ -344,31 +388,18 @@ internal class DayView(context: Context, private val host: TimelineHost) : ViewG
         val held = tiles
         tiles = otherTiles
         otherTiles = held
-        val were = blocks
-        blocks = otherBlocks
-        otherBlocks = were
-        val columns = layouts
-        layouts = otherLayouts
-        otherLayouts = columns
-        val place = shift
-        shift = otherShift
-        otherShift = place
-        syncTiles()
     }
 
-    // Only moves what is drawn already: nothing is laid out or drawn again.
     fun slide(selected: Float, other: Float) {
-        shift = selected
-        otherShift = other
+        tiles.shift = selected
+        otherTiles.shift = other
         for (index in 0 until tiles.size()) tiles.valueAt(index).translationX = selected
         for (index in 0 until otherTiles.size()) otherTiles.valueAt(index).translationX = other
     }
 
     fun closeOther() {
-        for (index in 0 until otherTiles.size()) removeView(otherTiles.valueAt(index))
+        for (index in 0 until otherTiles.size()) removeViewInLayout(otherTiles.valueAt(index))
         otherTiles.clear()
-        otherBlocks = Collections.emptyList()
-        otherLayouts = BlockLayouts.Empty
         paired = false
         slide(0f, 0f)
         invalidate()
@@ -386,8 +417,11 @@ internal class DayView(context: Context, private val host: TimelineHost) : ViewG
 
     // Called as the day scrolls: only a dense day's window and pinned titles depend on it.
     fun scrolled() {
-        if (windowStart != Int.MIN_VALUE && (windowStart != visibleStart() || windowHeight != viewportHeight())) syncTiles()
-        for (index in 0 until tiles.size()) tiles.valueAt(index).scrolled()
+        if (tiles.blocks.size > 64) update(tiles, tiles.blocks)
+        if (paired && otherTiles.blocks.size > 64) update(otherTiles, otherTiles.blocks)
+        if (tiles.longTitles || activeBlockId != 0L) {
+            for (index in 0 until tiles.size()) tiles.valueAt(index).scrolled()
+        }
     }
 
     override fun onMeasure(widthSpec: Int, heightSpec: Int) {
@@ -426,7 +460,7 @@ internal class DayView(context: Context, private val host: TimelineHost) : ViewG
 
     // The touch target, at least 48dp tall and centred on a shorter tile, and the visual
     // tile within it. Every length is rounded to pixels on its own, as it always was.
-    fun place(tile: TimeBlockView) {
+    override fun place(tile: TimeBlockView) {
         fun px(dp: Float) = Math.round(dp * density)
         val block = tile.block
         val columnWidth = max(width / density - TimelineGutter - TimelineEndPadding, 1f) / max(tile.columns.columnCount, 1)
@@ -459,36 +493,20 @@ internal class DayView(context: Context, private val host: TimelineHost) : ViewG
     override fun onDraw(canvas: Canvas) {
         val colours = host.palette
         val hidden = if (showsNow) hiddenGridLabelMinutes(minute) else null
-        val labels = preparedGridLabels?.takeIf { it.fits(context) } ?: GridLabels(context).also { preparedGridLabels = it }
+        val labels = preparedGridLabels?.takeIf {
+            it.density == density && it.fontScale == resources.configuration.fontScale
+        } ?: GridLabels(context).also { preparedGridLabels = it }
         canvas.save()
         canvas.translate(0f, topPx.toFloat())
         canvas.drawPath(hourPath, stroke.apply { color = colours.HourLine })
         canvas.drawPath(halfHourPath, stroke.apply { color = colours.HalfHourLine })
         canvas.drawPath(quarterPath, stroke.apply { color = colours.QuarterTick })
         canvas.drawPath(fiveMinutePath, stroke.apply { color = withAlpha(colours.QuarterTick, FiveMinuteTickAlpha) })
-        val labelWidth = (TimelineGutter - 8f) * density
-        val hourLabelHeight = HourLabelHeight * density
-        val halfHourLabelHeight = HalfHourLabelHeight * density
-        for (hour in 0 until 24) {
-            if (hidden != hour * 60) {
-                val label = labels.hours[hour]
-                label.draw(
-                    canvas,
-                    labelWidth - label.width,
-                    max(hourPx * hour - hourLabelHeight / 2f, 0f) + (hourLabelHeight - label.height) / 2f,
-                    colours.TimeText
-                )
-            }
-            if (hidden != hour * 60 + 30) {
-                val label = labels.halfHours[hour]
-                label.draw(
-                    canvas,
-                    labelWidth - label.width,
-                    hourPx * hour + hourPx / 2f - halfHourLabelHeight / 2f + (halfHourLabelHeight - label.height) / 2f,
-                    colours.MutedText
-                )
-            }
-        }
+        canvas.getClipBounds(labelClip)
+        val first = max((labelClip.top / hourPx).toInt() - 1, 0)
+        val last = min((labelClip.bottom / hourPx).toInt() + 1, 23)
+        labels.hours.drawGrid(canvas, density, first, last, hidden, colours.TimeText)
+        labels.halves.drawGrid(canvas, density, first, last, hidden, colours.MutedText)
         canvas.restore()
     }
 
@@ -568,12 +586,13 @@ internal class DayView(context: Context, private val host: TimelineHost) : ViewG
             paint.strokeWidth = strokeWidth
             paint.color = withAlpha(colours.Delete, 0.35f)
             canvas.drawRoundRect(half, half, width - half, height - half, max(radius - half, 0f), max(radius - half, 0f), paint)
-            val text = block ?: textBlock(time, textPaint, context.sp(15f), width).also { block = it }
+            val text = block ?: textBlock(time, textPaint, context.sp(15f), Unbounded, maxLines = 1).also { block = it }
+            val scale = min(1f, min((width - 8f * density) / text.width, (height - 4f * density) / text.height))
             text.draw(
                 canvas,
-                Math.round((width - text.width) / 2f).toFloat(),
-                Math.round((height - text.height) / 2f).toFloat(),
-                colours.Delete
+                Math.round((width - text.width * scale) / 2f).toFloat(),
+                Math.round((height - text.height * scale) / 2f).toFloat(),
+                colours.Delete, scale
             )
         }
     }

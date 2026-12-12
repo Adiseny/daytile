@@ -88,12 +88,14 @@ private class CentredLineHeight(private val lineHeight: Float) : LineHeightSpan 
 internal class TextBlock(private val layout: StaticLayout, private val top: Int, val width: Int, val height: Int, val maxLines: Int) {
     private val clipped = layout.height + top > height
 
-    fun draw(canvas: Canvas, x: Float, y: Float, colour: Int) {
+    fun draw(canvas: Canvas, x: Float, y: Float, colour: Int, scale: Float = 1f) {
+        if (height == 0) return
         layout.paint.color = colour
         canvas.save()
         canvas.translate(x, y)
+        if (scale != 1f) canvas.scale(scale, scale)
         if (clipped) canvas.clipRect(0, 0, width, height)
-        canvas.translate(0f, top.toFloat())
+        if (top != 0) canvas.translate(0f, top.toFloat())
         layout.draw(canvas)
         canvas.restore()
     }
@@ -116,7 +118,7 @@ internal fun textBlock(
     // A word too long for its line is divided at a syllable, with a hyphen.
     hyphenate: Boolean = false
 ): TextBlock {
-    val span = if (lineHeight > 0f && text.isNotEmpty()) CentredLineHeight(lineHeight) else null
+    val span = if (maxLines > 1 && lineHeight > 0f && text.isNotEmpty()) CentredLineHeight(lineHeight) else null
     val content: CharSequence = if (span == null) text else SpannableString(text).apply {
         setSpan(span, 0, length, Spanned.SPAN_INCLUSIVE_INCLUSIVE)
     }
@@ -134,6 +136,13 @@ internal fun textBlock(
             .build()
     var limit = maxLines
     var layout = build(limit)
+    // A single line only needs vertical centring. Its measured metrics already
+    // include fallback fonts. Preserve the span's rounding of odd line heights.
+    if (maxLines == 1 && lineHeight > 0f && text.isNotEmpty() && layout.lineCount == 1) {
+        val slack = ceil(lineHeight).toInt() - layout.height
+        val height = if (slack >= 0) layout.height + slack else layout.height + (if (slack < -1) slack and 1 else 0)
+        return TextBlock(layout, maxOf(0, slack / 2), width, if (height <= maxHeight) height else 0, 1)
+    }
     val above = span?.above ?: 0
     val below = span?.below ?: 0
     if (ellipsis && maxLines > 1 && layout.height + above + below > maxHeight) {

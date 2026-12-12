@@ -57,4 +57,4 @@ internal fun Activity.applyPlannerSystemBars(palette: PlannerPalette, dimmed: Bo
 }
 
 internal fun navigationBarColour(palette: PlannerPalette, dimmed: Boolean): Int =
-    if (dimmed) compositeOver(palette.Scrim, palette.Paper) else palette.Paper
+    if (dimmed) compositeOnPaper(palette.Scrim, palette.Paper) else palette.Paper

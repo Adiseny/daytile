@@ -94,7 +94,7 @@ class OverlapPolicy private constructor(
             return OverlapPolicy(counts, minutesPerSlot)
         }
 
-        private fun isValidCandidate(startMinutes: Int, durationMinutes: Int): Boolean {
+        internal fun isValidCandidate(startMinutes: Int, durationMinutes: Int): Boolean {
             return startMinutes >= 0 &&
                 durationMinutes >= TimeSnapper.MinimumDurationMinutes &&
                 startMinutes <= TimeSnapper.MinutesPerDay - durationMinutes &&
@@ -137,10 +137,7 @@ fun canShift(blocks: List<PlannerBlock>, ids: LongArray, deltaMinutes: Int): Boo
         if (held) {
             start += deltaMinutes
             end += deltaMinutes
-            if (start < 0 || block.durationMinutes < TimeSnapper.MinimumDurationMinutes ||
-                start > TimeSnapper.MinutesPerDay - block.durationMinutes ||
-                start % TimeSnapper.SnapMinutes != 0 || block.durationMinutes % TimeSnapper.SnapMinutes != 0
-            ) return false
+            if (!OverlapPolicy.isValidCandidate(start, block.durationMinutes)) return false
         }
         if (counts == null) continue
         start = start.coerceAtLeast(0).coerceAtMost(TimeSnapper.MinutesPerDay)

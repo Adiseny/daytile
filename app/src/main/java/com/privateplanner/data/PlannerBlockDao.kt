@@ -12,9 +12,6 @@ interface PlannerBlockDao {
     // A day's blocks by start then id.
     fun getBlocksForDate(dateEpochDay: Long): List<PlannerBlock>
 
-    // The blocks of the days from the first up to, not including, the end: by day, start then id.
-    fun getBlocksForDays(firstEpochDay: Long, endEpochDay: Long): List<PlannerBlock>
-
     // Blocks on the day that overlap [startMinutes, endMinutes), other than the excluded one.
     fun getPotentiallyOverlappingBlocks(
         dateEpochDay: Long,

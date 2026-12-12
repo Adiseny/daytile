@@ -5,6 +5,7 @@ import com.privateplanner.Reminders
 import com.privateplanner.Worker
 import com.privateplanner.data.PlannerRepository
 import com.privateplanner.data.PlannerWriteResult
+import com.privateplanner.domain.OverlapPolicy
 import com.privateplanner.domain.PlannerBlock
 import com.privateplanner.domain.PlannerBlockOrder
 import com.privateplanner.domain.TimeSnapper
@@ -14,7 +15,7 @@ import com.privateplanner.onMain
 import java.time.LocalDate
 import java.util.Collections
 import java.util.Arrays
-import java.util.function.Consumer
+import java.util.function.BiConsumer
 import java.util.function.Supplier
 import kotlin.math.abs
 
@@ -87,14 +88,13 @@ class PlannerViewModel(
     // week and the one either side of it.
     private val dayCache = HashMap<LocalDate, List<PlannerBlock>>()
     private val loadingDays = HashSet<LocalDate>()
-    private val loadingWeeks = HashSet<LocalDate>()
 
     // A neighbouring day as it is cached, for a day swipe to show before it is selected.
     fun cachedBlocks(date: LocalDate): List<PlannerBlock>? = dayCache[date]
 
     // Moves and resizes that are on screen but not yet saved, by block, and likewise blocks
     // on their way to another day, each as it will be there.
-    private val pendingTimes = LongSparseArray<PendingTime>()
+    private val pendingTimes = LongSparseArray<PlannerBlock>()
     private val pendingDays = LongSparseArray<PlannerBlock>()
     private val deletingBlockIds = HashSet<Long>()
     private var sheetWriting = false
@@ -108,47 +108,41 @@ class PlannerViewModel(
         onChange?.run()
     }
 
-    // Only missing days go to the worker. All writes publish their day on this thread,
-    // so cached days stay current, including when a save finishes after a day swipe.
+    // Prioritise the visible week. Each batch reads only missing days, and
+    // shares in-flight reads with day mode, even during a pinch or rapid swipe.
     private fun load(date: LocalDate) {
-        if (week) return loadWeeks(date)
-        val days = ArrayList<LocalDate>(3)
-        for (offset in 0..2) {
-            val day = date.plusDays(if (offset == 2) -1 else offset.toLong())
-            if (!dayCache.containsKey(day) && loadingDays.add(day)) days += day
-        }
-        if (days.isEmpty()) return
-        Worker.execute {
-            val read = days.map { if (it.isNear(selectedDate)) repository.getBlocksForDate(it) else null }
-            onMain {
-                var retry = false
-                for (index in days.indices) {
-                    val day = days[index]
-                    loadingDays.remove(day)
-                    val blocks = read[index]
-                    if (blocks != null) publish(day, blocks) else if (day.isNear(selectedDate)) retry = true
-                }
-                // The user can return to a day between a skipped read and this callback.
-                if (retry) load(selectedDate)
-            }
+        if (week) {
+            val monday = date.weekStart()
+            loadDays(monday, 7)
+            loadDays(monday.plusDays(7), 7)
+            loadDays(monday.minusDays(7), 7)
+        } else {
+            loadDays(date.minusDays(1), 3)
         }
     }
 
-    // The week on show, then the one after and the one before, each in one read. A week
-    // with every day cached is not read again.
-    private fun loadWeeks(date: LocalDate) {
-        val monday = date.weekStart()
-        for (index in 0..2) {
-            val first = monday.plusWeeks(if (index == 2) -1 else index.toLong())
-            var cached = true
-            for (day in 0..6) if (!dayCache.containsKey(first.plusDays(day.toLong()))) cached = false
-            if (cached || !loadingWeeks.add(first)) continue
-            Worker.execute {
-                val read = if (keeps(first)) repository.getBlocksForWeek(first) else null
-                onMain {
-                    loadingWeeks.remove(first)
-                    if (read != null) publishWeek(first, read) else if (keeps(first)) load(selectedDate)
+    private fun loadDays(first: LocalDate, count: Int) {
+        val days = ArrayList<LocalDate>(count)
+        for (offset in 0 until count) {
+            val day = first.plusDays(offset.toLong())
+            if (!dayCache.containsKey(day) && loadingDays.add(day)) days.add(day)
+        }
+        if (days.isEmpty()) return
+        Worker.execute {
+            val read = days.map { if (keeps(it)) repository.getBlocksForDate(it) else null }
+            onMain {
+                var retry = false
+                var refresh = false
+                for (index in days.indices) {
+                    val day = days[index]
+                    loadingDays.remove(day)
+                    val rows = read[index]
+                    if (rows == null) {
+                        if (keeps(day)) retry = true
+                    } else if (publish(day, rows, quiet = true)) refresh = true
                 }
+                if (refresh) changed()
+                if (retry) load(selectedDate)
             }
         }
     }
@@ -173,42 +167,29 @@ class PlannerViewModel(
         val shown = if (before != null && merged == before) before else merged
         dayCache[date] = shown
         if (shown === before) return false
-        if (selected) blocks = shown else if (!week) return false
+        if (selected) blocks = shown else if (!week || date.weekStart() != selectedDate.weekStart()) return false
         if (!quiet) changed()
         return true
-    }
-
-    // A week's rows are in the order of its days, so each day is one run of them.
-    private fun publishWeek(first: LocalDate, rows: List<PlannerBlock>) {
-        var index = 0
-        var different = false
-        for (offset in 0..6) {
-            val day = first.plusDays(offset.toLong())
-            var end = index
-            while (end < rows.size && rows[end].date == day) end++
-            val list: List<PlannerBlock> = if (end == index) Collections.emptyList() else ArrayList(rows.subList(index, end))
-            index = end
-            if (publish(day, list, quiet = true)) different = true
-        }
-        if (different) changed()
     }
 
     // The cached day again, with whatever is now pending.
     private fun republish(date: LocalDate, quiet: Boolean = false): Boolean =
         dayCache[date]?.let { publish(date, it, quiet) } ?: false
 
-    // The day as the write now ending left it, for what the write's end has to find in it.
-    private var written: List<PlannerBlock> = Collections.emptyList()
-
-    // A write, then its day as the write left it, in one trip to the worker.
-    private fun write(date: LocalDate, action: Supplier<Int>, done: Consumer<Int>) {
+    // A successful, already-snapped time edit exactly matches its preview.
+    // Rejections and legacy unsnapped values still reconcile with the stored day.
+    private fun write(
+        date: LocalDate,
+        action: Supplier<Int>,
+        previewed: Boolean = false,
+        done: BiConsumer<Int, List<PlannerBlock>>
+    ) {
         Worker.execute {
             val result = action.get()
-            val read = repository.getBlocksForDate(date)
+            val read = if (previewed && result == PlannerWriteResult.Success) null else repository.getBlocksForDate(date)
             onMain {
-                written = read
-                done.accept(result)
-                publish(date, read)
+                done.accept(result, read ?: Collections.emptyList())
+                if (read != null) publish(date, read)
             }
         }
     }
@@ -298,16 +279,11 @@ class PlannerViewModel(
 
     // The sheet for the block after the one just added at `start`, or none where the day
     // has run out.
-    private fun nextInRow(start: Int): PlannerSheet? {
-        var end = -1
-        var newest = -1L
-        for (block in written) {
-            if (block.startMinutes == start && block.id > newest) {
-                newest = block.id
-                end = block.endMinutes
-            }
-        }
-        if (start < 0 || end < 0 || end > TimeSnapper.MinutesPerDay - TimeSnapper.MinimumDurationMinutes) return null
+    private fun nextInRow(start: Int, written: List<PlannerBlock>): PlannerSheet? {
+        if (start < 0) return null
+        // Rows are ordered by start and then ID, with the newest tied start last.
+        val end = written.lastOrNull { it.startMinutes == start }?.endMinutes ?: return null
+        if (end > TimeSnapper.MinutesPerDay - TimeSnapper.MinimumDurationMinutes) return null
         return PlannerSheet(PlannerSheet.Create, end.toLong())
     }
 
@@ -317,7 +293,7 @@ class PlannerViewModel(
         if (title.isBlankTitle() || sheetWriting) return
         sheetWriting = true
         setSheetError(null)
-        write(selectedDate, action) { result ->
+        write(selectedDate, action) { result, written ->
             sheetWriting = false
             val error = when (result) {
                 PlannerWriteResult.Success -> null
@@ -327,7 +303,7 @@ class PlannerViewModel(
                 else -> "Could not save"
             }
             if (sheet === current) {
-                if (error == null) showSheet(nextInRow(rowStart)) else setSheetError(error)
+                if (error == null) showSheet(nextInRow(rowStart, written)) else setSheetError(error)
             } else if (error != null) {
                 showMessage(error)
             }
@@ -339,7 +315,7 @@ class PlannerViewModel(
         val block = block(blockId) ?: return
         if (!deletingBlockIds.add(blockId)) return
         pendingTimes.remove(blockId)
-        write(block.date, { repository.deleteBlock(block.date, block.id) }) { result ->
+        write(block.date, { repository.deleteBlock(block.date, block.id) }) { result, _ ->
             deletingBlockIds.remove(blockId)
             if (result == PlannerWriteResult.Success) {
                 sheet = null
@@ -356,7 +332,7 @@ class PlannerViewModel(
         val block = snackbar?.takeIf { it.id == snackbarId }?.deletedBlock
         if (block == null || undoing) return
         undoing = true
-        write(block.date, { repository.restoreBlock(block) }) { result ->
+        write(block.date, { repository.restoreBlock(block) }) { result, _ ->
             undoing = false
             when (result) {
                 PlannerWriteResult.Success -> clearSnackbar(snackbarId)
@@ -372,34 +348,25 @@ class PlannerViewModel(
         changed()
     }
 
-    fun moveBlock(blockId: Long, startMinutes: Int): Boolean {
-        val block = block(blockId) ?: return false
-        val start = TimeSnapper.clampStart(TimeSnapper.floorToSnap(startMinutes), block.durationMinutes)
-        if (start != block.startMinutes) setTime(block, start, block.durationMinutes)
-        return true
-    }
+    fun moveBlock(blockId: Long, startMinutes: Int): Boolean =
+        block(blockId)?.let { moveBlock(it, it.date, startMinutes) } ?: false
 
-    fun resizeBlock(blockId: Long, durationMinutes: Int): Boolean {
-        val block = block(blockId) ?: return false
-        val duration = TimeSnapper.clampDuration(block.startMinutes, TimeSnapper.snapDurationToNearest(durationMinutes))
-        if (duration == block.durationMinutes) return false
-        setTime(block, block.startMinutes, duration)
-        return true
-    }
+    fun resizeBlock(blockId: Long, durationMinutes: Int): Boolean =
+        block(blockId)?.let { resizeBlock(it, durationMinutes) } ?: false
 
     // Blocks of the selected day that were lifted together, by the same number of minutes:
     // on screen at once and saved behind in one write, all of them or none.
     fun shiftBlocks(ids: LongArray, deltaMinutes: Int) {
         val date = selectedDate
         val selected = ids.sortedIds()
-        val pending = arrayOfNulls<PendingTime>(selected.size)
+        val pending = arrayOfNulls<PlannerBlock>(selected.size)
         for (block in blocks) {
             val index = Arrays.binarySearch(selected, block.id)
             if (index < 0) continue
-            pending[index] = PendingTime(block.startMinutes + deltaMinutes, block.durationMinutes).also { pendingTimes.put(block.id, it) }
+            pending[index] = block.copy(startMinutes = block.startMinutes + deltaMinutes).also { pendingTimes.put(block.id, it) }
         }
         republish(date)
-        write(date, { repository.shiftBlocks(date, selected, deltaMinutes) }) { result ->
+        write(date, { repository.shiftBlocks(date, selected, deltaMinutes) }) { result, _ ->
             // A later change to one of them has taken that one over.
             for (index in selected.indices) if (pendingTimes[selected[index]] === pending[index]) pendingTimes.remove(selected[index])
             if (result == PlannerWriteResult.RejectedOverlap) {
@@ -410,10 +377,11 @@ class PlannerViewModel(
         }
     }
 
-    // From the week, where the block is of any of its days.
-    fun resizeBlock(block: PlannerBlock, durationMinutes: Int) {
+    fun resizeBlock(block: PlannerBlock, durationMinutes: Int): Boolean {
         val duration = TimeSnapper.clampDuration(block.startMinutes, TimeSnapper.snapDurationToNearest(durationMinutes))
-        if (duration != block.durationMinutes) setTime(block, block.startMinutes, duration)
+        if (duration == block.durationMinutes) return false
+        setTime(block, block.startMinutes, duration)
+        return true
     }
 
     // To another time of its day or to another day, from the week: on screen at once and
@@ -435,8 +403,9 @@ class PlannerViewModel(
             val from = repository.getBlocksForDate(block.date)
             val to = repository.getBlocksForDate(toDate)
             onMain {
-                // A later move of the same block has taken over, and its result settles both.
-                if (pendingDays[block.id] === moved) pendingDays.remove(block.id)
+                // A rejected move breaks the chain. Restore its source now, as
+                // later operations on the missing destination never read it.
+                if (result != PlannerWriteResult.Success || pendingDays[block.id] === moved) pendingDays.remove(block.id)
                 val fromChanged = publish(block.date, from, quiet = true)
                 val toChanged = publish(toDate, to, quiet = true)
                 if (fromChanged || toChanged) changed()
@@ -452,10 +421,11 @@ class PlannerViewModel(
 
     // On screen at once and saved behind. A save that fails leaves the day as stored.
     private fun setTime(block: PlannerBlock, startMinutes: Int, durationMinutes: Int) {
-        val pending = PendingTime(startMinutes, durationMinutes)
+        val pending = block.copy(startMinutes = startMinutes, durationMinutes = durationMinutes)
         pendingTimes.put(block.id, pending)
         republish(block.date)
-        write(block.date, { repository.updateTime(block.date, block.id, startMinutes, durationMinutes) }) { result ->
+        val snapped = OverlapPolicy.isValidCandidate(startMinutes, durationMinutes)
+        write(block.date, { repository.updateTime(block.date, block.id, startMinutes, durationMinutes) }, snapped) { result, _ ->
             // A later change to the same block has taken over, and its result settles both.
             if (pendingTimes[block.id] === pending) {
                 pendingTimes.remove(block.id)
@@ -479,14 +449,15 @@ class PlannerViewModel(
 
     private fun setDate(date: LocalDate) {
         if (date == selectedDate) return
+        val sameWeek = week && date.weekStart() == selectedDate.weekStart()
         selectedDate = date
-        dayCache.keys.retainAll { keeps(it) }
+        if (!sameWeek) dayCache.keys.retainAll { keeps(it) }
         blocks = dayCache[date] ?: Collections.emptyList()
         changed()
-        load(date)
+        if (!sameWeek) load(date)
     }
 
-    private fun block(blockId: Long): PlannerBlock? = blocks.firstOrNull { it.id == blockId }
+    internal fun block(blockId: Long): PlannerBlock? = blocks.firstOrNull { it.id == blockId }
 
     // A day as read, with what is on screen ahead of its save: a block bound for another
     // day gone from this one and standing on that one, and moves and resizes within the day.
@@ -510,15 +481,14 @@ class PlannerViewModel(
         val blocks = merged ?: read
         for (index in blocks.indices) {
             val block = blocks[index]
-            val pending = pendingTimes[block.id]
-            // Returning to a day can find an earlier move already stored there. Keep
-            // the latest cross-day preview too, without replacing a newly saved title.
-            val start = pending?.startMinutes ?: pendingDays[block.id]?.startMinutes ?: continue
-            val duration = pending?.durationMinutes ?: pendingDays[block.id]!!.durationMinutes
-            if (start == block.startMinutes && duration == block.durationMinutes) continue
+            val pending = pendingTimes[block.id] ?: pendingDays[block.id] ?: continue
+            // A rejected cross-day move may leave a later edit pending on the
+            // destination. It must never leak back to the original day.
+            if (pending.date != date) continue
+            if (pending.startMinutes == block.startMinutes && pending.durationMinutes == block.durationMinutes) continue
             if (merged == null) merged = ArrayList(blocks)
-            if (start != block.startMinutes) moved = true
-            merged[index] = block.copy(startMinutes = start, durationMinutes = duration)
+            if (pending.startMinutes != block.startMinutes) moved = true
+            merged[index] = if (pending.title == block.title) pending else pending.copy(title = block.title)
         }
         if (moved) merged?.sortWith(PlannerBlockOrder)
         return merged ?: blocks
@@ -542,11 +512,6 @@ class PlannerViewModel(
         changed()
     }
 }
-
-private class PendingTime(
-    val startMinutes: Int,
-    val durationMinutes: Int
-)
 
 private fun LocalDate.isNear(day: LocalDate): Boolean = abs(toEpochDay() - day.toEpochDay()) <= 1
 

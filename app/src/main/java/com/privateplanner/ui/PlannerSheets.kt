@@ -294,11 +294,22 @@ private class Bell(context: Context) : View(context) {
     }
 }
 
-// One day of the month: its number, in a filled pill when selected and a ringed one today.
-private class DayCell(context: Context, private val colours: PlannerPalette) : View(context) {
-    private val textPaint = context.textPaint(BodyMedium)
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private var number: TextBlock? = null
+// The calendar and week use the same whole-pixel centring for day numbers.
+// Only the paint differs. Numeric labels have a single baseline and no wrapping.
+internal class DayNumbers(private val paint: Paint) {
+    private val metrics = paint.fontMetricsInt
+
+    fun draw(canvas: Canvas, number: String, width: Int, top: Int, height: Int, ink: Int) {
+        paint.color = ink
+        val x = Math.round((width - ceil(paint.measureText(number))) / 2f)
+        val y = top + Math.round((height - metrics.descent + metrics.ascent) / 2f) - metrics.ascent
+        canvas.drawText(number, x.toFloat(), y.toFloat(), paint)
+    }
+}
+
+// One day of the month, in a filled pill when selected and a ringed one today.
+private class DayCell(context: Context, private val colours: PlannerPalette, private val numbers: DayNumbers) : View(context) {
+    private var number = ""
     private var today = false
 
     init {
@@ -306,15 +317,15 @@ private class DayCell(context: Context, private val colours: PlannerPalette) : V
     }
 
     fun bind(day: Int, selected: Boolean, today: Boolean, spoken: String) {
-        number = textBlock(day.toString(), textPaint, 0f, Unbounded)
+        number = day.toString()
         isSelected = selected
         this.today = today
-        // Spoken as a date, not as digits, with the ring and fill as states.
         contentDescription = if (today) "Today, $spoken" else spoken
         invalidate()
     }
 
     override fun onDraw(canvas: Canvas) {
+        val paint = TilePaint
         val inset = context.px(3f).toFloat()
         val radius = min(width - 2 * inset, height - 2 * inset) / 2f
         if (isSelected) {
@@ -332,13 +343,7 @@ private class DayCell(context: Context, private val colours: PlannerPalette) : V
                 max(radius - half, 0f), max(radius - half, 0f), paint
             )
         }
-        val text = number ?: return
-        text.draw(
-            canvas,
-            inset + Math.round((width - 2 * inset - text.width) / 2f),
-            inset + Math.round((height - 2 * inset - text.height) / 2f),
-            if (isSelected) colours.Sheet else colours.PrimaryText
-        )
+        numbers.draw(canvas, number, width, 0, height, if (isSelected) colours.Sheet else colours.PrimaryText)
     }
 }
 
@@ -357,7 +362,8 @@ internal class DateSheet(
     private val monthTitle = Label(
         context, TitleMedium, colours.PrimaryText, gravity = Gravity.CENTER_HORIZONTAL, centred = true
     )
-    private val cells = List(42) { DayCell(context, colours) }
+    private val numbers = DayNumbers(context.textPaint(BodyMedium))
+    private val cells = Array(42) { DayCell(context, colours, numbers) }
     private val bell = Bell(context)
     private val remindersLabel = Label(context, LabelLarge, 0, lineBox = true).apply { text = "Reminders" }
     private val reminders = PlannerButton(context, colours.PrimaryText, 15f)

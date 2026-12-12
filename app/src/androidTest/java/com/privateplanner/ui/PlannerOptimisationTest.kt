@@ -90,6 +90,93 @@ class PlannerOptimisationTest : PlannerTestHost() {
         }
     }
 
+    @Test fun weekReusesCachedDaysAndConfirmedTimePreviewsNeedNoDayReload() {
+        val monday = LocalDate.now().weekStart()
+        launch {
+            for (day in -1..7) for (start in intArrayOf(720, 540)) {
+                insertBlock(PlannerBlock(date = monday.plusDays(day.toLong()), title = "Day $day", startMinutes = start, durationMinutes = 30))
+            }
+        }
+        val reads = ArrayList<Long>()
+        val dao = object : com.privateplanner.data.PlannerBlockDao by database {
+            override fun getBlocksForDate(dateEpochDay: Long): List<PlannerBlock> {
+                reads.add(dateEpochDay)
+                return database.getBlocksForDate(dateEpochDay)
+            }
+        }
+        val cached = main {
+            PlannerViewModel(com.privateplanner.data.PlannerRepository(dao), com.privateplanner.Reminders(activity, database))
+        }
+        fun settle() {
+            worker { }
+            androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+        }
+        settle()
+        main { cached.showWeek(true) }
+        settle()
+        val day = main { cached.selectedDate }
+        val id = main {
+            val rows = (0..6).flatMap { cached.cachedBlocks(monday.plusDays(it.toLong()))!! }
+            assertEquals(List(14) { "Day ${it / 2}" }, rows.map { it.title })
+            assertEquals(List(14) { if (it % 2 == 0) 540 else 720 }, rows.map { it.startMinutes })
+            cached.blocks.first().id
+        }
+        assertEquals(21, reads.size)
+        assertEquals(21, reads.distinct().size)
+        main {
+            cached.moveBlock(id, 555)
+            cached.resizeBlock(id, 45)
+        }
+        settle()
+        assertEquals(21, reads.size)
+        val stored = worker { database.getBlocksForDate(day.toEpochDay()) }
+        assertEquals(stored, main { cached.blocks })
+        assertEquals(555, stored.first().startMinutes)
+        assertEquals(45, stored.first().durationMinutes)
+    }
+
+    @Test fun editsAfterARejectedDayMoveAndLegacyTimesMatchStorage() {
+        val monday = LocalDate.now().weekStart()
+        val tuesday = monday.plusDays(1)
+        launch {
+            insertBlock(PlannerBlock(date = monday, title = "Legacy", startMinutes = 542, durationMinutes = 30))
+            repeat(7) {
+                insertBlock(PlannerBlock(date = tuesday, title = "Busy $it", startMinutes = 600, durationMinutes = 60))
+            }
+        }
+        main { model.showWeek(true) }
+        await { main { model.cachedBlocks(monday)?.size == 1 && model.cachedBlocks(tuesday)?.size == 7 } }
+        main { model.resizeBlock(model.cachedBlocks(monday)!!.single(), 45) }
+        worker { }
+        val saved = worker { database.getBlocksForDate(monday.toEpochDay()) }
+        assertEquals(540, saved.single().startMinutes)
+        assertEquals(45, saved.single().durationMinutes)
+        main {
+            assertEquals(saved, model.cachedBlocks(monday))
+            model.moveBlock(saved.single(), tuesday, 600)
+            val preview = model.cachedBlocks(tuesday)!!.single { it.title == "Legacy" }
+            model.resizeBlock(preview, 90)
+        }
+        worker { }
+        main {
+            assertEquals(saved, model.cachedBlocks(monday))
+            assertEquals(7, model.cachedBlocks(tuesday)!!.size)
+        }
+        val wednesday = tuesday.plusDays(1)
+        main {
+            model.moveBlock(saved.single(), tuesday, 600)
+            val preview = model.cachedBlocks(tuesday)!!.single { it.title == "Legacy" }
+            model.moveBlock(preview, wednesday, 660)
+        }
+        worker { }
+        main {
+            assertEquals(saved, model.cachedBlocks(monday))
+            assertEquals(7, model.cachedBlocks(tuesday)!!.size)
+            assertTrue(model.cachedBlocks(wednesday)!!.isEmpty())
+        }
+        assertEquals(saved, worker { database.getBlocksForDate(monday.toEpochDay()) })
+    }
+
     @Test fun rapidCrossDayMovesNeverReplaceTheLatestPreviewWithAnEarlierSave() {
         val monday = LocalDate.now().weekStart()
         launch { insertBlock(PlannerBlock(date = monday, title = "Rapid moves", startMinutes = 540, durationMinutes = 30)) }

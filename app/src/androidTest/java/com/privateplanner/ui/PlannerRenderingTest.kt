@@ -8,6 +8,7 @@ import android.graphics.Color
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
+import android.view.accessibility.AccessibilityEvent
 import android.widget.ScrollView
 import com.privateplanner.domain.PlannerBlock
 import java.time.LocalDate
@@ -40,7 +41,16 @@ class PlannerRenderingTest : PlannerTestHost() {
                 Canvas(it).apply { drawColor(screen.palette.Paper); tile.draw(this) }
             }
             val before = capture()
-            val spoken = tile.contentDescription
+            fun description(): String {
+                val event = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED)
+                tile.onInitializeAccessibilityEvent(event)
+                val spoken = tile.createAccessibilityNodeInfo().contentDescription.toString()
+                assertEquals(spoken, event.contentDescription)
+                event.recycle()
+                return spoken
+            }
+            val spoken = description()
+            assertTrue(spoken.contains("Resize 保持, 9:00 to 10:00"))
             val down = SystemClock.uptimeMillis()
             val y = tile.height - activity.dp(4f)
             fun send(action: Int, at: Float) {
@@ -55,15 +65,13 @@ class PlannerRenderingTest : PlannerTestHost() {
                 val preview = capture()
                 try {
                     assertFalse("The preview must have resized", before.sameAs(preview))
-                    assertNotEquals(spoken, tile.contentDescription)
-                    assertEquals(tile.contentDescription, tile.createAccessibilityNodeInfo().contentDescription)
+                    assertNotEquals(spoken, description())
                 } finally { preview.recycle() }
                 send(MotionEvent.ACTION_CANCEL, y + activity.dp(80f))
                 val cancelled = capture()
                 try {
                     assertTrue("Cancel must restore text, geometry and ink", before.sameAs(cancelled))
-                    assertEquals(spoken, tile.contentDescription)
-                    assertEquals(spoken, tile.createAccessibilityNodeInfo().contentDescription)
+                    assertEquals(spoken, description())
                 } finally { cancelled.recycle() }
             } finally {
                 tile.cancelGesture()

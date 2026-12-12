@@ -13,7 +13,6 @@ internal const val QuarterHourTickLength = 18f
 internal const val GridStrokeWidth = 1f
 internal const val MinimumTouchTarget = 48f
 internal const val HourLabelHeight = 28f
-internal const val HalfHourLabelHeight = 22f
 internal const val BlockMoveHoldMillis = 350L
 internal const val QuickResizeMaxDurationMinutes = 30
 internal const val ResizeLaneFraction = 0.24f

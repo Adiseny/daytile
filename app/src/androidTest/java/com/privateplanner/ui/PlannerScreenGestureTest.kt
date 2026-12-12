@@ -508,7 +508,7 @@ class PlannerScreenGestureTest : PlannerTestHost() {
             val day = held.parent as DayView
             day.removeView(held)
             assertEquals(0L, day.activeBlockId)
-            val autoScroll = TimeBlockView::class.java.getDeclaredField("autoScroll").apply { isAccessible = true }
+            val autoScroll = BlockTile::class.java.getDeclaredField("autoScroll").apply { isAccessible = true }
             assertNull(autoScroll.get(held))
         }
         assertEquals(saved, stored("Held"))
@@ -561,7 +561,7 @@ class PlannerScreenGestureTest : PlannerTestHost() {
         await { stored("Renamed workflow") == null }
     }
 
-    // Every write reads its day again; a read that changes nothing must leave the list on
+    // A write that changes nothing must leave the list on
     // screen as it is, so that nothing is laid out or drawn for it.
     @Test fun aWriteThatChangesNothingKeepsTheListOnScreen() {
         launch { add("Same") }
