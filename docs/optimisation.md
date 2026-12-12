@@ -1,3 +1,19 @@
+# Release 1.6.4 — 12 December 2026
+
+The signed APK (version code 19) is 157,412 bytes, 76 bytes smaller than v1.6.3.
+Its SHA-256 is `82cbc40a22dc18a748c31c2feb36fd01802e065fd2cdd86d3e7914f02c2f8157`.
+The signing certificate and four reminder permissions are unchanged.
+
+All 79 unit tests passed. All 102 Android tests passed on both Android 8 and
+Android 17. The release fixes a one-pixel difference at 420 dpi by keeping
+adjacent day tiles in time order when scrolling backwards. The scrolling test
+now covers this density alongside the device's own density.
+
+An in-place upgrade from the published v1.6.3 APK on an isolated Android 8
+emulator preserved a 57,456-task database byte for byte. SQLite's integrity
+check passed after navigating between days and weeks. Release lint reported
+zero errors and 27 warnings. Privacy and shrinking checks passed.
+
 # Planner performance and large text — 12 December 2026
 
 Day and week views reuse visible tiles, gesture handling and cached dates.

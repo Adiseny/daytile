@@ -1,5 +1,7 @@
 package com.privateplanner.ui
 
+import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.view.View
@@ -35,32 +37,43 @@ class PlannerWindowingTest : PlannerTestHost() {
     @Test fun scrollingAndResizingCrowdedDaysMatchFreshWindowPixels() {
         launch()
         main {
-            var scroll = 0
-            val height = activity.px(300f)
-            val host = object : TimelineHost by screen {
-                override val scrollPx get() = scroll
-                override val viewportHeightPx get() = height
-                override val visibleBottomPx get() = height
+            checkDay(activity)
+            // At 420 dpi a ten-minute tile is 52.5 pixels tall. The shared
+            // edge must look identical after scrolling back to earlier times.
+            if (activity.resources.displayMetrics.densityDpi != 420) {
+                checkDay(activity.createConfigurationContext(Configuration(activity.resources.configuration).apply {
+                    densityDpi = 420
+                }))
             }
-            var rows = blocks(0)
-            val day = DayView(activity, host).apply { setBlocks(rows) }
-            for (widthDp in intArrayOf(400, 320)) {
-                val width = activity.px(widthDp.toFloat())
+        }
+    }
+
+    private fun checkDay(context: Context) {
+        var scroll = 0
+        val height = context.px(300f)
+        val host = object : TimelineHost by screen {
+            override val scrollPx get() = scroll
+            override val viewportHeightPx get() = height
+            override val visibleBottomPx get() = height
+        }
+        var rows = blocks(0)
+        val day = DayView(context, host).apply { setBlocks(rows) }
+        for (widthDp in intArrayOf(400, 320)) {
+            val width = context.px(widthDp.toFloat())
+            settle(day, width)
+            for (minute in intArrayOf(0, 360, 1200, 180)) {
+                scroll = context.px(heightForMinutes(minute))
+                day.scrolled()
                 settle(day, width)
-                for (minute in intArrayOf(0, 360, 1200, 180)) {
-                    scroll = activity.px(heightForMinutes(minute))
-                    day.scrolled()
-                    settle(day, width)
-                    val fresh = DayView(activity, host).apply { setBlocks(rows) }
-                    settle(fresh, width)
-                    val actual = image(day, scroll, height)
-                    val expected = image(fresh, scroll, height)
-                    try { assertTrue("Crowded day changed at $minute minutes, width $widthDp", expected.sameAs(actual)) }
-                    finally { actual.recycle(); expected.recycle() }
-                }
-                rows = rows.map { if (it.startMinutes == 180) it.copy(title = "Renamed 保持") else it }
-                day.setBlocks(rows)
+                val fresh = DayView(context, host).apply { setBlocks(rows) }
+                settle(fresh, width)
+                val actual = image(day, scroll, height)
+                val expected = image(fresh, scroll, height)
+                try { assertTrue("Crowded day changed at $minute minutes, width $widthDp", expected.sameAs(actual)) }
+                finally { actual.recycle(); expected.recycle() }
             }
+            rows = rows.map { if (it.startMinutes == 180) it.copy(title = "Renamed 保持") else it }
+            day.setBlocks(rows)
         }
     }
 

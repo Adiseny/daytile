@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.6.4 — 12 December 2026
+
+- Fixed clipped hour labels and a wrapping current-time badge at larger font sizes in light and dark colours.
+- Crowded weeks open and scroll more quickly. The calendar opens and changes months faster.
+- Fixed a one-pixel difference along tile edges when scrolling back through a crowded day on some screens.
+- Moving or resizing a task within a day avoids an extra database read when the saved time matches the preview.
+- Fixed an issue where a rejected move between days followed by another edit could leave a task missing or showing the wrong time.
+- Task storage and permissions are unchanged.
+
 ## 1.6.3 — 7 November 2026
 
 - Faster saves when moving several tiles: updates use each tile's full existing database key instead of scanning its day for every selected tile. A 504-tile comparison measured approximately 3.5–3.7 times faster repository saves; this is not a claim about overall app speed.

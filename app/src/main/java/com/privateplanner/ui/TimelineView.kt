@@ -153,10 +153,13 @@ internal abstract class TileLayer<T : BlockTile>(context: Context) : ViewGroup(c
         }
         var added = false
         val empty = tiles.size() == 0
+        var position = -1
         for (block in blocks) {
             if (block.startMinutes > end || block.endMinutes < start) {
                 if (!changed || !held(block.id)) continue
-            } else if (!changed && block.startMinutes <= tiles.end && block.endMinutes >= tiles.start) continue
+            }
+            position++
+            if (!changed && block.startMinutes <= tiles.end && block.endMinutes >= tiles.start) continue
             val tile = if (empty) null else tiles[block.id]
             if (tile != null) {
                 tile.retained = changed
@@ -166,8 +169,13 @@ internal abstract class TileLayer<T : BlockTile>(context: Context) : ViewGroup(c
                 child.retained = !empty && changed
                 if (tiles.shift != 0f) child.translationX = tiles.shift
                 tiles.put(block.id, child)
-                // The day's current-time badge remains its last child.
-                val index = if (tiles.day < 0) childCount - 1 else -1
+                // Adjacent day tiles can share a pixel after rounding. Insert
+                // earlier arrivals in time order so the same edge wins either way.
+                val index = when {
+                    tiles.day >= 0 -> -1
+                    !changed && start < tiles.start -> position
+                    else -> childCount - 1 // Keep the current-time badge last.
+                }
                 addViewInLayout(child, index, TileLayoutParams, true)
                 if (width != 0) place(child)
                 added = true

@@ -1,0 +1,7 @@
+Fixed clipped hour labels and the current-time badge at larger font sizes.
+Crowded weeks open and scroll more quickly.
+Tile edges stay consistent when scrolling back through a crowded day.
+The calendar opens and changes months faster.
+Moving and resizing tasks requires fewer database reads.
+Fixed incorrect task times after a rejected move between days.
+Task storage and permissions are unchanged.
