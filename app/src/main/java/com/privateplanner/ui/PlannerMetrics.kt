@@ -22,6 +22,11 @@ internal const val NoPreviewMinutes = Int.MIN_VALUE
 internal const val HoldStillTolerance = 14f
 // What shows of the day above the sheet beneath where the next block of a row will start.
 internal const val RowClearance = 28f
+// The highest a few to-dos go: this far below the heading's solid part, where the start of the
+// block being added still shows above them. And the keyboard's share of the screen, taken
+// for its height until it has first been seen.
+internal const val TodoClearance = 36f
+internal const val KeyboardShare = 0.38f
 internal const val QuickResizeDragThreshold = 10f
 internal const val ResizeHandleWidth = 28f
 internal const val ResizeHandleHeight = 3f

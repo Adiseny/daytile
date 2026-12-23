@@ -47,7 +47,7 @@ class PlannerWeekTest : PlannerTestHost() {
 
     @Test fun crowdedWeeksKeepNearbyLongAndHeldTilesAndReachBothEnds() {
         launch {
-            withTransaction {
+            inTransaction {
                 for (day in 0..6) {
                     for (start in 0 until 1440 step 10) repeat(7) { column -> on(day, "Dense $day/$start/$column", start, 10) }
                     on(day, "Long $day", 0, 1440)
@@ -107,7 +107,7 @@ class PlannerWeekTest : PlannerTestHost() {
         awaitWeekTile("After")
         main {
             assertSame(before, weekTile("After"))
-            assertSame(columns, before.columns)
+            assertEquals(columns, before.columns)
             assertTrue(before.createAccessibilityNodeInfo().contentDescription.startsWith("After,"))
         }
         assertEquals(area, bounds(before))
@@ -144,7 +144,7 @@ class PlannerWeekTest : PlannerTestHost() {
         main { assertTrue(heads()[other].performClick()) }
         await { main { !model.week && model.selectedDate == monday.plusDays(other.toLong()) } }
         awaitTile("There")
-        await("The day did not come back") { main { tile("There").isShown && (tile("There").parent.parent as View).alpha == 1f } }
+        await("The day did not come back") { main { tile("There").isShown && (tile("There").parent.parent.parent as View).alpha == 1f } }
     }
 
     @Test fun aHeldBlockMovesToAnotherDayAndQuarterHourKeepingItsMinutes() {
@@ -294,7 +294,7 @@ class PlannerWeekTest : PlannerTestHost() {
     @Test fun theDayAndTheWeekAreNeverOnShowTogether() {
         launch { add("Here") }
         awaitTile("Here")
-        val day = main { tile("Here").parent.parent as View }
+        val day = main { tile("Here").parent.parent.parent as View }
         val both = intArrayOf(0, 1)
         val x = screen.width / 2f
         val y = screen.height * 0.55f
@@ -462,7 +462,7 @@ class PlannerWeekTest : PlannerTestHost() {
         launch { add("Here") }
         awaitTile("Here")
         pinch(screen.width / 2f, screen.height * 0.55f, screen.context.dp(300f), screen.context.dp(262f))
-        await { main { !model.week && (tile("Here").parent.parent as View).alpha == 1f } }
+        await { main { !model.week && (tile("Here").parent.parent.parent as View).alpha == 1f } }
         assertNull(main { model.sheet })
     }
 

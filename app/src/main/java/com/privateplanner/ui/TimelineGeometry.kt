@@ -1,5 +1,9 @@
 package com.privateplanner.ui
 
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+
 // Shared by the first layout's tile window and the measured launch position.
 internal fun initialTimelineScroll(
     targetMinutes: Int,
@@ -14,66 +18,43 @@ internal fun initialTimelineScroll(
     return (targetPx - leadPx).coerceAtLeast(0).coerceAtMost(maxScrollPx)
 }
 
-internal object TimelineGeometry {
-    fun isInResizeZone(
-        x: Float,
-        yInVisual: Float,
-        blockWidthPx: Float,
-        visualHeightPx: Float,
-        durationMinutes: Int,
-        laneFraction: Float,
-        minimumTouchTargetPx: Float,
-        quickResizeMaxDurationMinutes: Int
-    ): Boolean {
-        val laneWidth = maxOf(blockWidthPx * laneFraction, minimumTouchTargetPx)
-            .coerceAtMost(blockWidthPx)
-        val laneStart = (blockWidthPx - laneWidth) / 2f
-        val inLane = x in laneStart..(laneStart + laneWidth)
-        return inLane &&
-            (durationMinutes <= quickResizeMaxDurationMinutes ||
-                yInVisual >= visualHeightPx - minimumTouchTargetPx)
-    }
+// Where a stroke resizes a block at once: the middle lane of a short one, and of a longer one
+// where that meets its lower edge.
+internal fun isInResizeZone(x: Float, y: Float, width: Float, height: Float, minutes: Int, density: Float): Boolean {
+    val target = MinimumTouchTarget * density
+    return abs(x - width / 2f) <= min(max(width * ResizeLaneFraction, target), width) / 2f &&
+        (minutes <= QuickResizeMaxDurationMinutes || y >= height - target)
+}
 
-    fun isInResizeHandle(
-        x: Float,
-        yInVisual: Float,
-        blockWidthPx: Float,
-        visualHeightPx: Float,
-        handleHitWidthPx: Float,
-        handleHitHeightPx: Float,
-        handleBottomPaddingPx: Float
-    ): Boolean {
-        val hitWidth = handleHitWidthPx.coerceAtMost(blockWidthPx)
-        val left = (blockWidthPx - hitWidth) / 2f
-        val right = left + hitWidth
-        val bottom = visualHeightPx - handleBottomPaddingPx
-        val top = (bottom - handleHitHeightPx).coerceAtLeast(0f)
-        return x in left..right && yInVisual in top..bottom
-    }
+// The handle, where a hold resizes instead of lifting: a little larger than it looks.
+internal fun isInResizeHandle(x: Float, y: Float, width: Float, height: Float, density: Float): Boolean {
+    val bottom = height - ResizeHandleBottomPadding * density
+    return abs(x - width / 2f) <= min(ResizeHandleLongPressHitWidth * density, width) / 2f &&
+        y <= bottom && y >= max(bottom - ResizeHandleLongPressHitHeight * density, 0f)
+}
 
-    fun edgeAutoScrollDelta(
-        pointerViewportY: Float,
-        visibleTopPx: Float,
-        visibleBottomPx: Float,
-        topReachPx: Float,
-        bottomReachPx: Float,
-        topMaxStepPx: Float,
-        bottomMaxStepPx: Float
-    ): Float {
-        if (visibleBottomPx <= visibleTopPx) return 0f
-        val topStart = visibleTopPx + topReachPx
-        val bottomStart = visibleBottomPx - bottomReachPx
-        return when {
-            pointerViewportY < topStart -> {
-                val strength = ((topStart - pointerViewportY) / topReachPx).coerceAtLeast(0f).coerceAtMost(1f)
-                -topMaxStepPx * strength * strength
-            }
-            pointerViewportY > bottomStart -> {
-                val strength = ((pointerViewportY - bottomStart) / bottomReachPx).coerceAtLeast(0f).coerceAtMost(1f)
-                val easedStrength = strength * strength * (3f - 2f * strength)
-                bottomMaxStepPx * easedStrength
-            }
-            else -> 0f
+internal fun edgeAutoScrollDelta(
+    pointerViewportY: Float,
+    visibleTopPx: Float,
+    visibleBottomPx: Float,
+    topReachPx: Float,
+    bottomReachPx: Float,
+    topMaxStepPx: Float,
+    bottomMaxStepPx: Float
+): Float {
+    if (visibleBottomPx <= visibleTopPx) return 0f
+    val topStart = visibleTopPx + topReachPx
+    val bottomStart = visibleBottomPx - bottomReachPx
+    return when {
+        pointerViewportY < topStart -> {
+            val strength = ((topStart - pointerViewportY) / topReachPx).coerceAtLeast(0f).coerceAtMost(1f)
+            -topMaxStepPx * strength * strength
         }
+        pointerViewportY > bottomStart -> {
+            val strength = ((pointerViewportY - bottomStart) / bottomReachPx).coerceAtLeast(0f).coerceAtMost(1f)
+            val easedStrength = strength * strength * (3f - 2f * strength)
+            bottomMaxStepPx * easedStrength
+        }
+        else -> 0f
     }
 }

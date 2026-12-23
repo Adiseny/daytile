@@ -5,10 +5,11 @@ import com.privateplanner.domain.MaxTitleLength
 import com.privateplanner.domain.PlannerBlock
 import com.privateplanner.domain.OverlapPolicy
 import com.privateplanner.domain.TimeSnapper
+import com.privateplanner.domain.TodoDay
 import com.privateplanner.domain.canShift
-import com.privateplanner.domain.sortedIds
 import java.time.LocalDate
 import java.util.Arrays
+import java.util.function.IntSupplier
 
 // How a write ended. Numbers rather than an enum, whose every constant would be an object
 // the app carries by name and makes as it starts.
@@ -28,142 +29,93 @@ class PlannerRepository(
     // from one place; no call site can forget to keep reminders in step.
     private val onWrite: Runnable = Runnable {}
 ) {
-    fun getBlocksForDate(date: LocalDate): List<PlannerBlock> {
-        return dao.getBlocksForDate(date.toEpochDay())
+    fun getBlocksForDate(date: LocalDate): List<PlannerBlock> = dao.getBlocksForDate(date.toEpochDay())
+
+    // Snapping and clamping always yield a valid time. A to-do put on the day is that same
+    // block moved there, as long as one typed in would have been.
+    fun createBlock(date: LocalDate, startMinutes: Int, title: String, todo: PlannerBlock? = null): Int = write {
+        val normalizedTitle = normalizeTitle(title)
+        val start = TimeSnapper.floorToValidStart(startMinutes)
+        val day = date.toEpochDay()
+        val blocks = dao.getBlocksForDate(day)
+        val duration = OverlapPolicy.from(blocks, 0).largestValidDuration(
+            start,
+            TimeSnapper.defaultDurationForStart(
+                start,
+                blocks.firstOrNull { it.startMinutes > start }?.startMinutes,
+                dao.getLatestPreviousDurationForTitle(normalizedTitle, day, start)
+            )
+        )
+        when {
+            duration == null -> PlannerWriteResult.NoSpace
+            todo != null -> rowResult(dao.moveBlock(todo, day, start, duration))
+            else -> insert(PlannerBlock(date = date, title = normalizedTitle, startMinutes = start, durationMinutes = duration))
+        }
     }
 
-    // Snapping and clamping below always yield a valid time, so only restoring a
-    // stored block needs an explicit range check.
-    fun createBlock(date: LocalDate, startMinutes: Int, title: String): Int {
-        return writeCatching {
-            val normalizedTitle = normalizeTitle(title)
-            val start = TimeSnapper.floorToValidStart(startMinutes)
-            val dateKey = date.toEpochDay()
-            dao.withTransaction transaction@{
-                val nextStart = dao.getNextStartMinutes(dateKey, start)
-                val previousDuration = dao.getLatestPreviousDurationForTitle(normalizedTitle, dateKey, start)
-                val preferredDuration = TimeSnapper.defaultDurationForStart(start, nextStart, previousDuration)
-                // A legacy boundary may round up: query the entire interval we will save.
-                val duration = TimeSnapper.snapDurationToNearest(preferredDuration)
-                val fittedDuration = overlapPolicy(date, start, start + duration, 0)
-                    .largestValidDuration(start, duration)
-                    ?: return@transaction PlannerWriteResult.NoSpace
-                dao.insertBlock(
-                    PlannerBlock(
-                        date = date,
-                        title = normalizedTitle,
-                        startMinutes = start,
-                        durationMinutes = fittedDuration
-                    )
-                )
-                PlannerWriteResult.Success
-            }
-        }
+    fun createTodo(title: String): Int = write {
+        insert(PlannerBlock(date = TodoDay, title = normalizeTitle(title), startMinutes = 0, durationMinutes = 0))
     }
 
     // A block is named by its day and id, as it is stored.
-    fun updateTitle(date: LocalDate, id: Long, title: String): Int {
-        return writeCatching {
-            rowResult(dao.updateTitle(date.toEpochDay(), id, normalizeTitle(title)))
-        }
+    fun updateTitle(date: LocalDate, id: Long, title: String): Int = write {
+        rowResult(dao.updateTitle(date.toEpochDay(), id, normalizeTitle(title)))
     }
 
-    fun updateTime(date: LocalDate, id: Long, startMinutes: Int, durationMinutes: Int): Int {
-        return writeCatching {
-            dao.withTransaction {
-                // The clamped duration always fits after the snapped start.
-                val start = TimeSnapper.floorToValidStart(startMinutes)
-                val duration = TimeSnapper.clampDuration(
-                    startMinutes = start,
-                    durationMinutes = TimeSnapper.snapDurationToNearest(durationMinutes)
-                )
-                if (!overlapPolicy(date, start, start + duration, id).canPlace(start, duration)) {
-                    PlannerWriteResult.RejectedOverlap
-                } else {
-                    // A block that has gone changes no row.
-                    rowResult(dao.updateTime(date.toEpochDay(), id, start, duration))
-                }
-            }
+    // A block of the day `from` to the day, start and length `to` has, or a to-do back to the list.
+    fun moveBlock(from: LocalDate, to: PlannerBlock): Int = write {
+        val blocks = getBlocksForDate(from)
+        val block = blocks.firstOrNull { it.id == to.id }
+        val start = TimeSnapper.floorToValidStart(to.startMinutes)
+        val duration = if (to.date == TodoDay) 0 else {
+            TimeSnapper.clampDuration(start, TimeSnapper.snapDurationToNearest(to.durationMinutes))
+        }
+        when {
+            block == null -> PlannerWriteResult.MissingBlock
+            !fits(to, if (to.date == from) blocks else getBlocksForDate(to.date), start, duration) -> PlannerWriteResult.RejectedOverlap
+            else -> rowResult(dao.moveBlock(block, to.date.toEpochDay(), start, duration))
         }
     }
 
     // Several blocks of one day by the same number of minutes, all or none: each is checked
-    // where it lands with the others already moved, before any is written.
-    fun shiftBlocks(date: LocalDate, ids: LongArray, deltaMinutes: Int): Int {
-        return writeCatching {
-            dao.withTransaction transaction@{
-                val day = date.toEpochDay()
-                val blocks = dao.getBlocksForDate(day)
-                val selected = ids.sortedIds()
-                if (!canShift(blocks, selected, deltaMinutes)) return@transaction PlannerWriteResult.RejectedOverlap
-                var rows = 0
-                for (block in blocks) {
-                    if (Arrays.binarySearch(selected, block.id) >= 0) rows += dao.moveBlock(block, day, block.startMinutes + deltaMinutes, block.durationMinutes)
-                }
-                // One that has gone since takes none of the others with it.
-                if (rows > 0) PlannerWriteResult.Success else PlannerWriteResult.MissingBlock
+    // where it lands with the others already moved, before any is written. The ids are in order.
+    fun shiftBlocks(date: LocalDate, ids: LongArray, deltaMinutes: Int): Int = write {
+        val blocks = getBlocksForDate(date)
+        if (!canShift(blocks, ids, deltaMinutes)) PlannerWriteResult.RejectedOverlap else {
+            var rows = 0
+            for (block in blocks) if (Arrays.binarySearch(ids, block.id) >= 0) {
+                rows += dao.moveBlock(block, date.toEpochDay(), block.startMinutes + deltaMinutes, block.durationMinutes)
             }
+            // One that has gone since takes none of the others with it.
+            if (rows > 0) PlannerWriteResult.Success else PlannerWriteResult.MissingBlock
         }
     }
 
-    // To another day, keeping its length, under the rules of a move within a day.
-    fun moveToDay(date: LocalDate, id: Long, toDate: LocalDate, startMinutes: Int): Int {
-        return writeCatching {
-            dao.withTransaction transaction@{
-                val block = dao.getBlock(date.toEpochDay(), id) ?: return@transaction PlannerWriteResult.MissingBlock
-                val start = TimeSnapper.floorToValidStart(startMinutes)
-                val duration = TimeSnapper.clampDuration(start, TimeSnapper.snapDurationToNearest(block.durationMinutes))
-                if (!overlapPolicy(toDate, start, start + duration, id).canPlace(start, duration)) {
-                    PlannerWriteResult.RejectedOverlap
-                } else {
-                    rowResult(dao.moveBlock(block, toDate.toEpochDay(), start, duration))
-                }
-            }
+    fun deleteBlock(date: LocalDate, id: Long): Int = write { rowResult(dao.deleteBlock(date.toEpochDay(), id)) }
+
+    // A deleted block or to-do back as it was.
+    fun restoreBlock(block: PlannerBlock): Int = write {
+        val blocks = getBlocksForDate(block.date)
+        when {
+            blocks.any { it.id == block.id } -> PlannerWriteResult.MissingBlock
+            !fits(block, blocks, block.startMinutes, block.durationMinutes) -> PlannerWriteResult.RejectedOverlap
+            else -> insert(block)
         }
     }
 
-    fun deleteBlock(date: LocalDate, id: Long): Int {
-        return writeCatching {
-            rowResult(dao.deleteBlock(date.toEpochDay(), id))
-        }
+    // The list has room for any to-do.
+    private fun fits(block: PlannerBlock, among: List<PlannerBlock>, startMinutes: Int, durationMinutes: Int): Boolean =
+        block.date == TodoDay || OverlapPolicy.from(among, block.id).canPlace(startMinutes, durationMinutes)
+
+    private fun insert(block: PlannerBlock): Int {
+        dao.insertBlock(block)
+        return PlannerWriteResult.Success
     }
 
-    fun restoreBlock(block: PlannerBlock): Int {
-        return writeCatching {
-            dao.withTransaction transaction@{
-                if (dao.getBlock(block.date.toEpochDay(), block.id) != null) {
-                    return@transaction PlannerWriteResult.MissingBlock
-                }
-                val title = normalizeTitle(block.title)
-                require(
-                    block.startMinutes >= 0 &&
-                        block.durationMinutes >= TimeSnapper.MinimumDurationMinutes &&
-                        block.startMinutes <= TimeSnapper.MinutesPerDay - block.durationMinutes
-                )
-                if (!overlapPolicy(block.date, block.startMinutes, block.endMinutes, block.id)
-                        .canPlace(block.startMinutes, block.durationMinutes)
-                ) {
-                    return@transaction PlannerWriteResult.RejectedOverlap
-                }
-                dao.insertBlock(block.copy(title = title))
-                PlannerWriteResult.Success
-            }
-        }
-    }
-
-    private fun overlapPolicy(
-        date: LocalDate,
-        startMinutes: Int,
-        endMinutes: Int,
-        excludedBlockId: Long
-    ): OverlapPolicy = OverlapPolicy.from(
-        dao.getPotentiallyOverlappingBlocks(date.toEpochDay(), startMinutes, endMinutes, excludedBlockId),
-        excludedBlockId
-    )
-
-    private inline fun writeCatching(block: () -> Int): Int {
+    // Every write is one transaction.
+    private fun write(action: IntSupplier): Int {
         val result = try {
-            block()
+            dao.withTransaction(action)
         } catch (_: IllegalArgumentException) {
             PlannerWriteResult.InvalidInput
         } catch (exception: Exception) {
@@ -182,7 +134,6 @@ private fun rowResult(rows: Int): Int =
 
 private fun normalizeTitle(title: String): String {
     val normalized = title.trim()
-    require(normalized.isNotEmpty())
-    require(normalized.length <= MaxTitleLength)
+    require(normalized.isNotEmpty() && normalized.length <= MaxTitleLength)
     return normalized
 }

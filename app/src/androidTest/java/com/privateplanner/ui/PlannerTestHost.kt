@@ -27,6 +27,11 @@ internal fun View.descendants(): Sequence<View> = sequence {
     }
 }
 
+internal fun PlannerDatabase.inTransaction(action: () -> Unit) = withTransaction {
+    action()
+    0
+}
+
 open class PlannerTestHost {
     private lateinit var scenario: ActivityScenario<TestHostActivity>
     internal lateinit var activity: TestHostActivity

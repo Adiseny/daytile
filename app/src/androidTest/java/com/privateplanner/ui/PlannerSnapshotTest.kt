@@ -30,7 +30,7 @@ class PlannerSnapshotTest : PlannerTestHost() {
     }
 
     private fun daySettled() = await { main {
-        screen.descendants().filterIsInstance<TimeBlockView>().all { it.translationX == 0f }
+        screen.descendants().filterIsInstance<TimeBlockView>().all { (it.parent as View).translationX == 0f }
     } }
 
     private fun weekAt(y: Int) {
@@ -48,7 +48,7 @@ class PlannerSnapshotTest : PlannerTestHost() {
 
     @Test fun normalDayAndWeekSnapshots() {
         launch {
-            withTransaction {
+            inTransaction {
                 for (day in 0..6) for (index in 0..7) insertBlock(PlannerBlock(
                     date = monday.plusDays(day.toLong()), title = "Plan $day/$index", startMinutes = index * 180,
                     durationMinutes = if (index % 3 == 0) 15 else 90
@@ -71,7 +71,7 @@ class PlannerSnapshotTest : PlannerTestHost() {
 
     @Test fun crowdedDayAndWeekSnapshots() {
         launch {
-            withTransaction {
+            inTransaction {
                 for (day in 0..6) {
                     for (start in 0 until 1440 step 10) repeat(7) { column -> insertBlock(PlannerBlock(
                         date = monday.plusDays(day.toLong()), title = "Dense $day/$start/$column", startMinutes = start, durationMinutes = 10

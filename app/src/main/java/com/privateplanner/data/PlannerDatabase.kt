@@ -2,10 +2,8 @@ package com.privateplanner.data
 
 import android.content.Context
 import android.database.SQLException
-import android.database.sqlite.SQLiteCursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
-import android.database.sqlite.SQLiteProgram
 import android.database.sqlite.SQLiteStatement
 import android.os.Build
 import com.privateplanner.domain.PlannerBlock
@@ -13,7 +11,7 @@ import com.privateplanner.domain.TimeSnapper
 import java.io.File
 import java.time.LocalDate
 import java.util.Collections
-import java.util.function.Supplier
+import java.util.function.IntSupplier
 
 private const val DatabaseName = "private_planner.db"
 private const val SchemaVersion = 9
@@ -135,27 +133,15 @@ class PlannerDatabase(private val context: Context, private val name: String? = 
         opened = null
     }
 
-    override fun <R> withTransaction(block: Supplier<R>): R {
+    override fun withTransaction(block: IntSupplier): Int {
         val database = db
         database.beginTransactionNonExclusive()
         try {
-            return block.get().also { database.setTransactionSuccessful() }
+            return block.asInt.also { database.setTransactionSuccessful() }
         } finally {
             database.endTransaction()
         }
     }
-
-    override fun getBlocksForDate(dateEpochDay: Long) = blocks(BlocksForDateQuery, dateEpochDay)
-
-    override fun getPotentiallyOverlappingBlocks(
-        dateEpochDay: Long,
-        startMinutes: Int,
-        endMinutes: Int,
-        excludedBlockId: Long
-    ) = blocks(OverlappingQuery, dateEpochDay, excludedBlockId, endMinutes.toLong(), startMinutes.toLong())
-
-    override fun getNextStartMinutes(dateEpochDay: Long, startMinutes: Int) =
-        scalar(NextStartMinutesQuery, null, dateEpochDay, startMinutes.toLong())?.toInt()
 
     override fun getLatestPreviousDurationForTitle(title: String, dateEpochDay: Long, startMinutes: Int) =
         scalar(PreviousDurationQuery, title, dateEpochDay, startMinutes.toLong())?.toInt()
@@ -166,7 +152,7 @@ class PlannerDatabase(private val context: Context, private val name: String? = 
     override fun insertBlock(block: PlannerBlock) {
         var id = block.id
         if (id == 0L) {
-            id = statement(LastId).simpleQueryForLong() + 1
+            id = statement(LastId, null, LongArray(0)).simpleQueryForLong() + 1
             db.execSQL("$LastId = $id")
         }
         write(
@@ -178,14 +164,8 @@ class PlannerDatabase(private val context: Context, private val name: String? = 
     override fun getNextStart(dateEpochDay: Long, startMinutes: Int) =
         scalar(NextStartQuery, null, dateEpochDay, startMinutes.toLong())
 
-    override fun getBlocksStartingAt(dateEpochDay: Long, startMinutes: Int) =
-        blocks(BlocksStartingAtQuery, dateEpochDay, startMinutes.toLong())
-
     override fun updateTitle(dateEpochDay: Long, id: Long, title: String) =
         write("UPDATE blocks SET title = ?$OneBlock", title, dateEpochDay, id)
-
-    override fun updateTime(dateEpochDay: Long, id: Long, startMinutes: Int, durationMinutes: Int) =
-        write("UPDATE blocks SET start = ?, duration = ?$OneBlock", null, startMinutes.toLong(), durationMinutes.toLong(), dateEpochDay, id)
 
     override fun moveBlock(block: PlannerBlock, toEpochDay: Long, startMinutes: Int, durationMinutes: Int) = write(
         "UPDATE blocks SET day = ?, start = ?, duration = ? WHERE day = ? AND start = ? AND id = ?",
@@ -194,22 +174,11 @@ class PlannerDatabase(private val context: Context, private val name: String? = 
 
     override fun deleteBlock(dateEpochDay: Long, id: Long) = write("DELETE FROM blocks$OneBlock", null, dateEpochDay, id)
 
-    override fun getBlock(dateEpochDay: Long, id: Long) =
-        blocks("SELECT $BlockColumns FROM blocks$OneBlock", dateEpochDay, id).firstOrNull()
-
-    private fun blocks(sql: String, vararg numbers: Long): List<PlannerBlock> {
-        val cursor = db.rawQueryWithFactory(
-            { _, driver, table, query ->
-                query.bindAll(null, numbers)
-                SQLiteCursor(driver, table, query)
-            },
-            sql,
-            null,
-            "blocks"
-        )
+    override fun getBlocksForDate(dateEpochDay: Long): List<PlannerBlock> {
+        val cursor = db.rawQuery(BlocksForDateQuery, arrayOf(dateEpochDay.toString()))
         try {
             if (!cursor.moveToFirst()) return Collections.emptyList()
-            val date = LocalDate.ofEpochDay(numbers[0])
+            val date = LocalDate.ofEpochDay(dateEpochDay)
             val rows = ArrayList<PlannerBlock>(cursor.count)
             do {
                 rows += PlannerBlock(
@@ -226,36 +195,20 @@ class PlannerDatabase(private val context: Context, private val name: String? = 
         }
     }
 
-    // Always returns a row. Missing titles and alarms are normal, so they must not allocate
-    // SQLiteDoneException and its stack trace. No stored time is MIN_VALUE.
-    private fun scalar(sql: String, text: String?, vararg numbers: Long): Long? {
-        val statement = statement(sql, scalar = true)
-        statement.bindAll(text, numbers)
-        return statement.simpleQueryForLong().takeUnless { it == Long.MIN_VALUE }
+    private fun scalar(sql: String, text: String?, vararg numbers: Long): Long? =
+        statement(sql, text, numbers).simpleQueryForLong().takeUnless { it == Long.MIN_VALUE }
+
+    private fun write(sql: String, text: String?, vararg numbers: Long): Int = statement(sql, text, numbers).executeUpdateDelete()
+
+    // A statement's text, where it has any, is its first argument, and the rest are numbers.
+    private fun statement(sql: String, text: String?, numbers: LongArray): SQLiteStatement {
+        val statement = statements.getOrPut(sql) { db.compileStatement(sql) }
+        var index = 1
+        if (text != null) statement.bindString(index++, text)
+        for (number in numbers) statement.bindLong(index++, number)
+        return statement
     }
-
-    private fun write(sql: String, text: String?, vararg numbers: Long): Int {
-        val statement = statement(sql)
-        statement.bindAll(text, numbers)
-        return statement.executeUpdateDelete()
-    }
-
-    private fun statement(sql: String, scalar: Boolean = false): SQLiteStatement =
-        statements.getOrPut(sql) {
-            db.compileStatement(if (scalar) "SELECT IFNULL(($sql), ${Long.MIN_VALUE})" else sql)
-        }
 }
-
-// A statement's text, where it has any, is its first argument, and the rest are numbers,
-// bound as numbers: text bound for a number would compare as text against expressions such
-// as start + duration.
-private fun SQLiteProgram.bindAll(text: String?, numbers: LongArray) {
-    var index = 1
-    if (text != null) bindString(index++, text)
-    for (number in numbers) bindLong(index++, number)
-}
-
-private const val BlockColumns = "id, title, start, duration"
 
 // The blocks themselves in the order the planner reads them, by day, start and id, with no
 // row ids and so no index beside them: a day is one run of neighbouring rows, and a block
@@ -268,26 +221,22 @@ private const val OneBlock = " WHERE day = ? AND id = ?"
 
 private const val LastId = "PRAGMA application_id"
 
-// The orders asked for below are the table's own, so none of them sorts.
-private const val BlocksForDateQuery = "SELECT $BlockColumns FROM blocks WHERE day = ? ORDER BY start, id"
+// The order asked for is the table's own, so nothing is sorted.
+private const val BlocksForDateQuery = "SELECT id, title, start, duration FROM blocks WHERE day = ? ORDER BY start, id"
 
-// Only feeds overlap counts, so row order does not matter.
-private const val OverlappingQuery =
-    "SELECT $BlockColumns FROM blocks WHERE day = ? AND id != ? AND start < ? AND start + duration > ?"
-
-private const val NextStartMinutesQuery = "SELECT start FROM blocks WHERE day = ? AND start > ? ORDER BY start LIMIT 1"
+// The two below always answer with a row. Missing titles and alarms are normal, so they must
+// not allocate SQLiteDoneException and its stack trace. No stored time is MIN_VALUE.
+private const val OrNone = "), ${Long.MIN_VALUE})"
 
 // Walks back through the table from the day and minute until a title matches: a handful
 // of rows for a title in regular use, and every earlier block for one never used, under a
 // millisecond off the main thread after ten years of blocks. An index of titles made that
 // instant, and was two fifths of the database. Row-value comparisons are available on
 // every supported Android version.
-private const val PreviousDurationQuery = "SELECT duration FROM blocks " +
-    "WHERE title = ? AND (day, start) < (?, ?) ORDER BY day DESC, start DESC, id DESC LIMIT 1"
+private const val PreviousDurationQuery = "SELECT IFNULL((SELECT duration FROM blocks " +
+    "WHERE title = ? AND duration > 0 AND (day, start) < (?, ?) ORDER BY day DESC, start DESC, id DESC LIMIT 1$OrNone"
 
 // Reminders keep a single pending alarm: the epoch minute of the next block starting at
 // or after a given day/minute, which is the first row from there on.
-private const val NextStartQuery =
-    "SELECT day * ${TimeSnapper.MinutesPerDay} + start FROM blocks WHERE (day, start) >= (?, ?) ORDER BY day, start LIMIT 1"
-
-private const val BlocksStartingAtQuery = "SELECT $BlockColumns FROM blocks WHERE day = ? AND start = ? ORDER BY id"
+private const val NextStartQuery = "SELECT IFNULL((SELECT day * ${TimeSnapper.MinutesPerDay} + start FROM blocks " +
+    "WHERE (day, start) >= (?, ?) ORDER BY day, start LIMIT 1$OrNone"

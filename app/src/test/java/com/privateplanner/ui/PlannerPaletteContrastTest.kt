@@ -108,6 +108,20 @@ class PlannerPaletteContrastTest {
         }
     }
 
+    // A to-do's tile stands on the dimmed day beside the text box, and is told from both.
+    @Test
+    fun todoTilesReadClearlyAndStandApartFromTheDayAndTheTextBoxAtEveryMinute() {
+        forEachMinutePalette { minute, palette ->
+            val tile = todoTile(palette)
+            assertContrast(minute, "PrimaryText on a to-do", palette.PrimaryText, tile, 7f)
+            val day = contrast(tile, navigationBarColour(palette, dimmed = true))
+            assertTrue("To-do ratio $day < 1.4 on the day at minute $minute", day >= 1.4f)
+            val box = contrast(tile, palette.Sheet)
+            assertTrue("To-do ratio $box < 1.1 beside the text box at minute $minute", box >= 1.1f)
+            assertTrue("Deeper than the box by day, lighter by night", (luminance(tile) < luminance(palette.Sheet)) == palette.LightBackground)
+        }
+    }
+
     @Test
     fun paletteFollowsTheClock() {
         val night = paletteForMinute(3 * 60)

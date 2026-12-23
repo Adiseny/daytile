@@ -1,10 +1,15 @@
 package com.privateplanner.ui
 
+import android.graphics.Insets
 import android.graphics.Rect
 import android.os.Build
 import android.os.SystemClock
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.WindowInsetsAnimation
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.EditText
 import android.widget.ScrollView
@@ -66,7 +71,7 @@ class PlannerScreenGestureTest : PlannerTestHost() {
         awaitTile("Stays")
         val today = main { model.selectedDate }
         gesture(screen.width * 0.8f, screen.height * 0.5f, -screen.context.dp(40f), 0f)
-        await { main { tile("Stays").translationX == 0f && screen.descendants().filterIsInstance<TimeBlockView>().count() == 1 } }
+        await { main { (tile("Stays").parent as View).translationX == 0f && screen.descendants().filterIsInstance<TimeBlockView>().count() == 1 } }
         assertEquals(today, main { model.selectedDate })
         assertTrue(haptics.isEmpty())
     }
@@ -94,8 +99,8 @@ class PlannerScreenGestureTest : PlannerTestHost() {
         send(MotionEvent.ACTION_MOVE, -along)
         main {
             val travel = screen.width - screen.context.dp(TimelineGutter)
-            assertEquals(-along, tile("This day's").translationX, 1f)
-            assertEquals(travel - along, tile("Next day's").translationX, 1f)
+            assertEquals(-along, (tile("This day's").parent as View).translationX, 1f)
+            assertEquals(travel - along, (tile("Next day's").parent as View).translationX, 1f)
             assertEquals(today, model.selectedDate)
         }
         // Past 72dp the finger has felt the tick; back under it and let go, the day stays.
@@ -104,7 +109,7 @@ class PlannerScreenGestureTest : PlannerTestHost() {
         send(MotionEvent.ACTION_MOVE, -screen.context.dp(30f))
         SystemClock.sleep(120)
         send(MotionEvent.ACTION_UP, -screen.context.dp(30f))
-        await { main { screen.descendants().filterIsInstance<TimeBlockView>().count() == 1 && tile("This day's").translationX == 0f } }
+        await { main { screen.descendants().filterIsInstance<TimeBlockView>().count() == 1 && (tile("This day's").parent as View).translationX == 0f } }
         assertEquals(today, main { model.selectedDate })
 
         // Let go past it and the next day's blocks are kept as they are, not built again.
@@ -118,7 +123,7 @@ class PlannerScreenGestureTest : PlannerTestHost() {
         await { main { screen.descendants().filterIsInstance<TimeBlockView>().count() == 1 } }
         main {
             assertSame(arriving, tile("Next day's"))
-            assertEquals(0f, arriving.translationX)
+            assertEquals(0f, (arriving.parent as View).translationX)
         }
     }
 
@@ -407,7 +412,7 @@ class PlannerScreenGestureTest : PlannerTestHost() {
 
     @Test fun denseDayKeepsOnlyNearbyTilesAndScrollsToBothEnds() {
         launch {
-            withTransaction {
+            inTransaction {
                 for (start in 0 until 1440 step 10) repeat(7) { column -> add("Dense $start/$column", start, 10) }
             }
         }
@@ -428,7 +433,7 @@ class PlannerScreenGestureTest : PlannerTestHost() {
 
     @Test fun denseDayKeepsLongAndHeldTilesAcrossWindowChanges() {
         launch {
-            withTransaction {
+            inTransaction {
                 for (start in 0 until 1440 step 10) repeat(7) { column -> add("Window $start/$column", start, 10) }
                 add("All day", start = 0, duration = 1440)
             }
@@ -444,7 +449,7 @@ class PlannerScreenGestureTest : PlannerTestHost() {
                 it.recycle()
             }
         }
-        await { main { (held.parent as DayView).activeBlockId == held.block.id } }
+        await { main { (held.parent.parent as DayView).activeBlockId == held.block.id } }
         scrollTo(100_000)
         main {
             assertSame(held, tile("Window 0/0"))
@@ -463,7 +468,7 @@ class PlannerScreenGestureTest : PlannerTestHost() {
 
     @Test fun liftedBlocksSurviveCrowdedWindowsAndCarryBoundsFollowEdits() {
         launch {
-            withTransaction {
+            inTransaction {
                 add("Lift 0/0", 0, 10)
                 for (start in 20 until 1440 step 10) repeat(7) { column -> add("Lift $start/$column", start, 10) }
             }
@@ -471,7 +476,7 @@ class PlannerScreenGestureTest : PlannerTestHost() {
         scrollTo(0)
         awaitTile("Lift 0/0")
         val first = main { tile("Lift 0/0") }
-        val day = main { first.parent as DayView }
+        val day = main { first.parent.parent as DayView }
         main { day.lift(first.block.id) }
         scrollTo(100_000)
         awaitTile("Lift 1430/6")
@@ -485,7 +490,7 @@ class PlannerScreenGestureTest : PlannerTestHost() {
             day.toggle(last.block.id)
             assertEquals(60, day.clampCarry(60))
             // Optimistic edits update the cached bounds before their save completes.
-            model.moveBlock(first.block.id, 5)
+            model.moveBlock(first.block, first.block.date, 5)
             assertEquals(-5, day.clampCarry(-60))
             day.putDownAll()
         }
@@ -505,8 +510,8 @@ class PlannerScreenGestureTest : PlannerTestHost() {
         }
         await { main { screen.descendants().filterIsInstance<DayView>().first().activeBlockId == saved!!.id } }
         main {
-            val day = held.parent as DayView
-            day.removeView(held)
+            val day = held.parent.parent as DayView
+            (held.parent as ViewGroup).removeView(held)
             assertEquals(0L, day.activeBlockId)
             val autoScroll = BlockTile::class.java.getDeclaredField("autoScroll").apply { isAccessible = true }
             assertNull(autoScroll.get(held))
@@ -576,6 +581,86 @@ class PlannerScreenGestureTest : PlannerTestHost() {
         assertSame(shown, main { model.blocks })
     }
 
+    @Test fun deletingAndUndoingShowBeforeTheyAreSaved() {
+        launch { add("Shown"); add("Other", 700) }
+        awaitTile("Shown")
+        val before = main { model.blocks }
+        val saved = java.util.concurrent.CountDownLatch(1)
+        com.privateplanner.Worker.execute { saved.await() }
+        main {
+            model.openActions(before.first().id)
+            model.deleteBlock(before.first().id)
+            assertEquals(listOf("Other"), model.blocks.map { it.title })
+            assertTrue(screen.descendants().filterIsInstance<TimeBlockView>().none { it.block.title == "Shown" })
+            assertNull(model.sheet)
+            assertEquals("Deleted", model.snackbar!!.message)
+            val undo = model.snackbar!!
+            model.undoDelete(undo)
+            model.undoDelete(undo)
+            assertEquals(before, model.blocks)
+            assertEquals("Shown", tile("Shown").block.title)
+            assertNull(model.snackbar)
+        }
+        saved.countDown()
+        assertEquals(before, storedToday())
+        androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+        assertEquals(before, main { model.blocks })
+        assertNull(main { model.snackbar })
+    }
+
+    // Before Android 11 the window's decor uses up the stable insets it hands down.
+    @Test fun theMessageStandsAboveTheNavigationBar() {
+        launch { add("Shown") }
+        awaitTile("Shown")
+        main { model.deleteBlock(tile("Shown").block.id) }
+        await { main { screen.descendants().filterIsInstance<Label>().any { it.text == "Undo" && it.height > 0 } } }
+        main {
+            val insets = screen.rootWindowInsets
+            @Suppress("DEPRECATION")
+            val bar = if (android.os.Build.VERSION.SDK_INT >= 30) {
+                insets.getInsets(android.view.WindowInsets.Type.navigationBars()).bottom
+            } else {
+                insets.stableInsetBottom
+            }
+            val undo = screen.descendants().filterIsInstance<Label>().first { it.text == "Undo" }
+            val area = Rect().also { undo.getDrawingRect(it); screen.offsetDescendantRectToMyCoords(undo, it) }
+            assertTrue("The device has a navigation bar", bar > 0)
+            assertTrue("Undo ends at ${area.bottom} of ${screen.height}, beneath a bar of $bar", area.bottom <= screen.height - bar)
+        }
+    }
+
+    @Test fun aDeletionOrUndoThatCannotBeSavedIsTakenBack() {
+        launch { add("Shown") }
+        var fails = true
+        val dao = object : com.privateplanner.data.PlannerBlockDao by database {
+            override fun deleteBlock(dateEpochDay: Long, id: Long) = if (fails) 0 else database.deleteBlock(dateEpochDay, id)
+        }
+        val refused = main {
+            PlannerViewModel(com.privateplanner.data.PlannerRepository(dao), com.privateplanner.Reminders(activity, database))
+        }
+        fun settle() {
+            worker { }
+            androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+        }
+        settle()
+        val before = main { refused.blocks }
+        main { refused.deleteBlock(before.single().id) }
+        settle()
+        assertEquals(before, main { refused.blocks })
+        assertEquals("Could not delete", main { refused.snackbar!!.message })
+        fails = false
+        main { refused.deleteBlock(before.single().id) }
+        settle()
+        worker { repeat(7) { database.add("Busy $it") } }
+        main {
+            refused.undoDelete(refused.snackbar!!)
+            assertEquals(before, refused.blocks)
+        }
+        settle()
+        assertEquals((0..6).map { "Busy $it" }, main { refused.blocks }.map { it.title })
+        assertEquals("Could not restore; that time is no longer available", main { refused.snackbar!!.message })
+    }
+
     @Test fun cachedDaysStayCurrentAfterRapidEditsRejectedMovesAndUndo() {
         launch {
             repeat(7) { add("Busy $it", 540, 60) }
@@ -584,6 +669,7 @@ class PlannerScreenGestureTest : PlannerTestHost() {
         awaitTile("Moving")
         val date = main { model.selectedDate }
         val id = stored("Moving")!!.id
+        fun move(start: Int) = model.moveBlock(model.block(id)!!, date, start)
         fun settle() {
             worker { }
             androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().waitForIdleSync()
@@ -592,16 +678,16 @@ class PlannerScreenGestureTest : PlannerTestHost() {
         main {
             // Optimistic movement is rejected by the stored overlap limit while another
             // day is selected. Returning must show the saved position, not the preview.
-            model.moveBlock(id, 540)
+            move(540)
             model.shiftDay(1)
         }
         settle()
         main {
             model.jumpTo(date)
             assertEquals(660, model.blocks.first { it.id == id }.startMinutes)
-            model.moveBlock(id, 720)
-            model.moveBlock(id, 725)
-            model.resizeBlock(id, 45)
+            move(720)
+            move(725)
+            model.resizeBlock(model.block(id)!!, 45)
             model.shiftDay(1)
         }
         settle()
@@ -617,7 +703,7 @@ class PlannerScreenGestureTest : PlannerTestHost() {
         main {
             model.jumpTo(date)
             assertTrue(model.blocks.none { it.id == id })
-            model.undoDelete(model.snackbar!!.id)
+            model.undoDelete(model.snackbar!!)
             // Evict the day while restoring it, then request it again before the write
             // completes. A late prefetch must not replace the restored block.
             model.shiftDay(20)
@@ -644,7 +730,8 @@ class PlannerScreenGestureTest : PlannerTestHost() {
         worker { }
         androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().waitForIdleSync()
         val today = main { cached.selectedDate.toEpochDay() }
-        assertEquals(3, reads.size)
+        assertEquals(setOf(today - 1, today, today + 1, com.privateplanner.domain.TodoDay.toEpochDay()), reads.keys.toSet())
+        reads.remove(com.privateplanner.domain.TodoDay.toEpochDay())
         main {
             repeat(100) {
                 cached.shiftDay(1)
@@ -713,7 +800,8 @@ class PlannerScreenGestureTest : PlannerTestHost() {
         fun tickFrom(palette: PlannerPalette) = main {
             PlannerScreen::class.java.getDeclaredField("palette").apply { isAccessible = true }.set(screen, palette)
             (PlannerScreen::class.java.getDeclaredField("clock").apply { isAccessible = true }.get(screen) as Runnable).run()
-            assertSame(shown, screen.palette)
+            assertEquals(shown.Minute, screen.palette.Minute)
+            assertEquals(shown.Paper, screen.palette.Paper)
         }
         tickFrom(others.first { it !== shown && it.LightBackground == shown.LightBackground })
         assertSame("A step within a ramp must leave the sheet alone", typedInto, field())
@@ -738,4 +826,44 @@ class PlannerScreenGestureTest : PlannerTestHost() {
             assertTrue(screen.handler.hasCallbacks(clock))
         }
     }
+
+    // The sheet goes with the keyboard as far as the navigation bar, and never past it and back.
+    @Test fun theSheetFollowsTheKeyboardWithoutTurningBack() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        launch()
+        openCreate()
+        SystemClock.sleep(900)
+        val moving = KeyboardMoving(screen)
+        fun under(keyboard: Int): Int {
+            main { moving.to(keyboard) }
+            await { main { !screen.isLayoutRequested } }
+            return main {
+                val sheet = screen.descendants().filterIsInstance<InputSheet>().first()
+                screen.height - IntArray(2).also(sheet::getLocationInWindow)[1] - sheet.height
+            }
+        }
+        main { moving.begin() }
+        val keyboard = listOf(900, 400, 120, 60, 30, 12, 3, 1, 0)
+        val leaving = keyboard.map(::under)
+        assertEquals(leaving.sortedDescending(), leaving)
+        assertEquals(900 + screen.context.px(8f), leaving.first())
+        val bar = main { screen.rootWindowInsets.getInsets(WindowInsets.Type.navigationBars()).bottom }
+        assertEquals(maxOf(bar, screen.context.px(8f)), leaving.last())
+        assertEquals(leaving, keyboard.asReversed().map(::under).asReversed())
+        main { moving.end() }
+    }
+}
+
+// Apart from the tests, whose class Android 8 could not load with these types in it.
+private class KeyboardMoving(private val view: View) {
+    private val animation = WindowInsetsAnimation(WindowInsets.Type.ime(), null, 300)
+
+    fun begin() = view.dispatchWindowInsetsAnimationPrepare(animation)
+
+    fun to(height: Int) {
+        val insets = WindowInsets.Builder(view.rootWindowInsets).setInsets(WindowInsets.Type.ime(), Insets.of(0, 0, 0, height)).build()
+        view.dispatchWindowInsetsAnimationProgress(insets, listOf(animation))
+    }
+
+    fun end() = view.dispatchWindowInsetsAnimationEnd(animation)
 }

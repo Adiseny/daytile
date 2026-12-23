@@ -40,7 +40,7 @@ class GroupShiftTest {
                 block(index.toLong() - 40, if (snapped) random.nextInt(280) * 5 else random.nextInt(1500) - 30,
                     if (snapped) (random.nextInt(36) + 2) * 5 else random.nextInt(200) - 5)
             }
-            val ids = blocks.filter { random.nextBoolean() }.map { it.id }.shuffled(random).toLongArray() + 999L
+            val ids = blocks.filter { random.nextBoolean() }.map { it.id }.toLongArray() + 999L
             val delta = if (iteration % 3 == 0) random.nextInt(25) - 12 else (random.nextInt(49) - 24) * 5
             assertEquals("Case $iteration at $delta", previous(blocks, ids, delta), canShift(blocks, ids, delta))
         }
@@ -51,7 +51,7 @@ class GroupShiftTest {
         val moving = listOf(block(20, 60, 30), block(21, 90, 30))
         val blocks = crowded + moving
         for (delta in -60..100 step 5) {
-            assertEquals(previous(blocks, longArrayOf(21, 20), delta), canShift(blocks, longArrayOf(21, 20), delta))
+            assertEquals(previous(blocks, longArrayOf(20, 21), delta), canShift(blocks, longArrayOf(20, 21), delta))
         }
         assertEquals(true, canShift(blocks, longArrayOf(20, 21), 30))
         assertEquals(true, canShift(blocks, longArrayOf(999), 10))
@@ -60,10 +60,10 @@ class GroupShiftTest {
 
     @Test fun legacyEndsInsideASnapIntervalAreCheckedWithoutMutatingSelection() {
         val blocks = List(7) { block(it + 1L, 603, 11) } + listOf(block(20, 590, 10), block(21, 680, 10))
-        val ids = longArrayOf(21, 20)
+        val ids = longArrayOf(20, 21)
         for (delta in -30..80 step 5) {
             assertEquals(previous(blocks, ids, delta), canShift(blocks, ids, delta))
-            assertArrayEquals(longArrayOf(21, 20), ids)
+            assertArrayEquals(longArrayOf(20, 21), ids)
         }
         assertEquals(false, canShift(blocks, ids, 20))
         assertEquals(true, canShift(blocks, ids, 25))

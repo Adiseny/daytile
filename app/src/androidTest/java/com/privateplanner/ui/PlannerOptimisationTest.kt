@@ -121,14 +121,17 @@ class PlannerOptimisationTest : PlannerTestHost() {
             assertEquals(List(14) { if (it % 2 == 0) 540 else 720 }, rows.map { it.startMinutes })
             cached.blocks.first().id
         }
-        assertEquals(21, reads.size)
-        assertEquals(21, reads.distinct().size)
+        // Three weeks and the to-do list, each once.
+        assertEquals(22, reads.size)
+        assertEquals(22, reads.distinct().size)
+        assertTrue(com.privateplanner.domain.TodoDay.toEpochDay() in reads)
         main {
-            cached.moveBlock(id, 555)
-            cached.resizeBlock(id, 45)
+            cached.moveBlock(cached.block(id)!!, day, 555)
+            cached.resizeBlock(cached.block(id)!!, 45)
         }
         settle()
-        assertEquals(21, reads.size)
+        // One for each save to check the room there is, and none to show it.
+        assertEquals(24, reads.size)
         val stored = worker { database.getBlocksForDate(day.toEpochDay()) }
         assertEquals(stored, main { cached.blocks })
         assertEquals(555, stored.first().startMinutes)
@@ -275,7 +278,7 @@ class PlannerOptimisationTest : PlannerTestHost() {
         main { model.jumpTo(LocalDate.of(2026, 2, 9)); model.showWeek(true) }
         await { main { screen.descendants().filterIsInstance<WeekView>().first().isShown } }
         for (direction in intArrayOf(1, -1)) {
-            val header = main { screen.descendants().first { it.contentDescription?.startsWith("Jump date, February") == true } }
+            val header = main { screen.descendants().first { it.contentDescription?.startsWith("Jump date, February") == true }.parent as View }
             val before = main { image(header) }
             val down = SystemClock.uptimeMillis()
             val x = main { screen.width * 0.65f }
@@ -332,7 +335,8 @@ class PlannerOptimisationTest : PlannerTestHost() {
         await { main { screen.descendants().filterIsInstance<WeekView>().first().isShown } }
         for (date in arrayOf(LocalDate.of(2026, 2, 16), LocalDate.of(2026, 12, 21))) {
             main { model.jumpTo(date) }
-            val header = main { screen.descendants().first { it.contentDescription?.startsWith("Jump date, ") == true } }
+            val button = main { screen.descendants().first { it.contentDescription?.startsWith("Jump date, ") == true } }
+            val header = button.parent as View
             val down = SystemClock.uptimeMillis()
             val x = main { screen.width * 0.7f }
             val y = main { screen.height * 0.5f }
@@ -347,7 +351,7 @@ class PlannerOptimisationTest : PlannerTestHost() {
                 }
                 touch(down, MotionEvent.ACTION_MOVE, intArrayOf(0), floatArrayOf(x - activity.dp(110f)), floatArrayOf(y))
                 await { main {
-                    val title = header.contentDescription.toString()
+                    val title = button.contentDescription.toString()
                     if (date.monthValue == 2) title.contains("February") && title.contains("March")
                     else title.contains("December 2026") && title.contains("January 2027")
                 } }

@@ -1,11 +1,12 @@
 package com.privateplanner.ui
 
 import com.privateplanner.domain.TimeSnapper
-import kotlin.math.cbrt
-import kotlin.math.pow
+import kotlin.math.max
 
 // Colours are ARGB ints throughout.
 internal class PlannerPalette(
+    // The minute of the day it is for.
+    val Minute: Int,
     val Paper: Int,
     val Sheet: Int,
     val PrimaryText: Int,
@@ -28,50 +29,13 @@ internal fun withAlpha(colour: Int, alpha: Float): Int = (colour and 0x00FFFFFF)
 internal fun compositeOnPaper(foreground: Int, paper: Int): Int {
     val alpha = foreground ushr 24
     val inverse = 255 - alpha
-    fun mix(shift: Int): Int =
+    fun channel(shift: Int): Int =
         (((foreground ushr shift and 0xFF) * alpha + (paper ushr shift and 0xFF) * inverse + 127) / 255)
-    return 0xFF000000.toInt() or (mix(16) shl 16) or (mix(8) shl 8) or mix(0)
+    return 0xFF000000.toInt() or (channel(16) shl 16) or (channel(8) shl 8) or channel(0)
 }
 
-private fun linear(channel: Int): Double {
-    val x = channel / 255.0
-    return if (x >= 0.04045) ((x + 0.055) / 1.055).pow(2.4) else x / 12.92
-}
-
-private fun encoded(linear: Double): Int =
-    channel((if (linear >= 0.0031308) 1.055 * linear.pow(1 / 2.4) - 0.055 else linear * 12.92).toFloat())
-
-// A straight line through Oklab, where equal steps look equal: the space the palettes
-// were tuned in.
-internal fun lerp(from: Int, to: Int, fraction: Float): Int {
-    val t = fraction.coerceAtLeast(0f).coerceAtMost(1f).toDouble()
-    fun lab(colour: Int): DoubleArray {
-        val r = linear(colour ushr 16 and 0xFF)
-        val g = linear(colour ushr 8 and 0xFF)
-        val b = linear(colour and 0xFF)
-        val l = cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
-        val m = cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
-        val s = cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
-        return doubleArrayOf(
-            0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
-            1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
-            0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
-        )
-    }
-    val a = lab(from)
-    val b = lab(to)
-    val lightness = (1 - t) * a[0] + t * b[0]
-    val greenRed = (1 - t) * a[1] + t * b[1]
-    val blueYellow = (1 - t) * a[2] + t * b[2]
-    val l = (lightness + 0.3963377774 * greenRed + 0.2158037573 * blueYellow).pow(3)
-    val m = (lightness - 0.1055613458 * greenRed - 0.0638541728 * blueYellow).pow(3)
-    val s = (lightness - 0.0894841775 * greenRed - 1.2914855480 * blueYellow).pow(3)
-    val alpha = channel(((1 - t) * (from ushr 24) + t * (to ushr 24)).toFloat() / 255f)
-    return (alpha shl 24) or
-        (encoded(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s) shl 16) or
-        (encoded(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s) shl 8) or
-        encoded(-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s)
-}
+// The way from one opaque colour to another.
+internal fun mix(from: Int, to: Int, fraction: Float): Int = compositeOnPaper(withAlpha(to, fraction), from)
 
 // The planner follows the clock, not the system theme: light through the day,
 // dark at night, with slow ramps between hand-designed anchors and two
@@ -84,86 +48,62 @@ private const val HourLineBlend = 0.42f
 private const val HalfHourLineBlend = 0.34f
 private const val QuarterTickBlend = 0.26f
 
-private const val Opaque = 0xFF000000.toInt()
-
-// An anchor's four colours are given as RGB and are opaque.
-private fun palette(light: Boolean, paper: Int, sheet: Int, lineInk: Int, timeText: Int) = PlannerPalette(
-    Paper = paper or Opaque,
-    Sheet = sheet or Opaque,
-    PrimaryText = if (light) 0xFF1A1814.toInt() else 0xFFEFE7DA.toInt(),
-    MutedText = if (light) 0xFF675E51.toInt() else 0xFF9C9384.toInt(),
-    TimeText = timeText or Opaque,
-    HourLine = lerp(paper or Opaque, lineInk or Opaque, HourLineBlend),
-    HalfHourLine = lerp(paper or Opaque, lineInk or Opaque, HalfHourLineBlend),
-    QuarterTick = lerp(paper or Opaque, lineInk or Opaque, QuarterTickBlend),
-    AddButtonDisabled = if (light) 0xFFE0D8CD.toInt() else 0xFF39322A.toInt(),
-    Delete = if (light) 0xFF9B4F45.toInt() else 0xFFC9756A.toInt(),
-    Scrim = if (light) 0x661A1814 else 0xAA0B0906.toInt(),
-    LightBackground = light
+// One hand-designed anchor, its colours as RGB. minute = when it is fully reached. ramp = fade
+// from the previous stop across the segment; otherwise the previous colours hold and the theme
+// steps here in one minute. Polarity may only change on a step, never on a ramp.
+private class DaylightStop(
+    val minute: Int, val ramp: Boolean, val light: Boolean, val paper: Int, val sheet: Int, val lineInk: Int, val timeText: Int
 )
 
-private val NightPalette = palette(false, 0x15120D, 0x221C15, 0x6F5B3E, 0xC6BBA8)
-private val MiddayPalette = palette(true, 0xF6F2EC, 0xFFF9F1, 0x574A38, 0x3F3932)
-
-// minute = when this stop is fully reached. ramp = fade from the previous stop
-// across the segment; otherwise the previous palette holds and the theme steps
-// here in one minute. Polarity may only change on a step, never on a ramp.
-private class DaylightStop(val minute: Int, val ramp: Boolean, val palette: PlannerPalette)
-
-private val DaylightStops = listOf(
-    DaylightStop(0, false, NightPalette),
-    DaylightStop(5 * 60, false, NightPalette),
+private val DaylightStops = arrayOf(
+    DaylightStop(0, false, false, 0x15120D, 0x221C15, 0x68543C, 0xC6BBA8),
+    DaylightStop(5 * 60, false, false, 0x15120D, 0x221C15, 0x68543C, 0xC6BBA8),
     // First light: the night sky warms before sunrise.
-    DaylightStop(6 * 60 + 45, true, palette(false, 0x1C1710, 0x291F15, 0x7D6440, 0xCDBFA4)),
+    DaylightStop(6 * 60 + 45, true, false, 0x1C1710, 0x291F15, 0x735E3D, 0xCDBFA4),
     // Sunrise: polarity flips to warm morning light.
-    DaylightStop(7 * 60, false, palette(true, 0xF3E6D0, 0xFCF1DE, 0x6E5730, 0x4A3B24)),
-    DaylightStop(9 * 60 + 30, true, palette(true, 0xF5EDDE, 0xFEF6E8, 0x625234, 0x443A28)),
-    DaylightStop(13 * 60, true, MiddayPalette),
-    DaylightStop(16 * 60 + 30, true, palette(true, 0xF6EEDD, 0xFEF5E5, 0x64522F, 0x463B26)),
+    DaylightStop(7 * 60, false, true, 0xF3E6D0, 0xFCF1DE, 0x685028, 0x4A3B24),
+    DaylightStop(9 * 60 + 30, true, true, 0xF5EDDE, 0xFEF6E8, 0x59482A, 0x443A28),
+    DaylightStop(13 * 60, true, true, 0xF6F2EC, 0xFFF9F1, 0x4E3E2D, 0x3F3932),
+    DaylightStop(16 * 60 + 30, true, true, 0xF6EEDD, 0xFEF5E5, 0x5D4925, 0x463B26),
     // Golden hour: the warmest light of the day.
-    DaylightStop(19 * 60 + 30, true, palette(true, 0xF1E2C8, 0xFAEDD6, 0x6E5426, 0x4B3B1F)),
+    DaylightStop(19 * 60 + 30, true, true, 0xF1E2C8, 0xFAEDD6, 0x694C20, 0x4B3B1F),
     // Dusk: polarity flips back to a warm dark evening.
-    DaylightStop(20 * 60, false, palette(false, 0x1F1810, 0x2D2214, 0x876A3E, 0xD2C2A2)),
-    DaylightStop(22 * 60 + 30, true, NightPalette)
+    DaylightStop(20 * 60, false, false, 0x1F1810, 0x2D2214, 0x80633B, 0xD2C2A2),
+    DaylightStop(22 * 60 + 30, true, false, 0x15120D, 0x221C15, 0x68543C, 0xC6BBA8)
 )
+
+// A to-do's tile: the text box's colour a little way towards the hour labels', so that by day
+// it is a shade deeper than the box and by night a shade lighter, at every hour's own warmth.
+internal fun todoTile(palette: PlannerPalette): Int =
+    mix(palette.Sheet, palette.TimeText, if (palette.LightBackground) 0.063f else 0.1f)
 
 // The palette changes at most once per step.
 internal const val PaletteStepMinutes = 5
 
+internal fun paletteStep(minuteOfDay: Int): Int = minuteOfDay - minuteOfDay % PaletteStepMinutes
+
 internal fun paletteForMinute(minuteOfDay: Int): PlannerPalette {
     val minute = minuteOfDay.coerceAtLeast(0).coerceAtMost(TimeSnapper.MinutesPerDay - 1)
     val index = DaylightStops.indexOfLast { it.minute <= minute }
-    val current = DaylightStops[index]
-    val next = DaylightStops.getOrNull(index + 1)
-    if (next == null || !next.ramp) return current.palette
-    val fraction = (minute - current.minute).toFloat() / (next.minute - current.minute)
-    val from = current.palette
-    val to = next.palette
+    val from = DaylightStops[index]
+    val to = DaylightStops.getOrNull(index + 1)?.takeIf { it.ramp } ?: from
+    val fraction = (minute - from.minute).toFloat() / max(to.minute - from.minute, 1)
+    val light = from.light
+    val paper = mix(from.paper, to.paper, fraction)
+    val lineInk = mix(from.lineInk, to.lineInk, fraction)
     return PlannerPalette(
-        Paper = lerp(from.Paper, to.Paper, fraction),
-        Sheet = lerp(from.Sheet, to.Sheet, fraction),
-        // Ramps never cross an ink-polarity boundary, so these are the same at both ends.
-        PrimaryText = from.PrimaryText,
-        MutedText = from.MutedText,
-        TimeText = lerp(from.TimeText, to.TimeText, fraction),
-        HourLine = lerp(from.HourLine, to.HourLine, fraction),
-        HalfHourLine = lerp(from.HalfHourLine, to.HalfHourLine, fraction),
-        QuarterTick = lerp(from.QuarterTick, to.QuarterTick, fraction),
-        AddButtonDisabled = from.AddButtonDisabled,
-        Delete = from.Delete,
-        Scrim = from.Scrim,
-        LightBackground = from.LightBackground
+        Minute = minute,
+        Paper = paper,
+        Sheet = mix(from.sheet, to.sheet, fraction),
+        PrimaryText = if (light) 0xFF1A1814.toInt() else 0xFFEFE7DA.toInt(),
+        MutedText = if (light) 0xFF675E51.toInt() else 0xFF9C9384.toInt(),
+        TimeText = mix(from.timeText, to.timeText, fraction),
+        HourLine = mix(paper, lineInk, HourLineBlend),
+        HalfHourLine = mix(paper, lineInk, HalfHourLineBlend),
+        QuarterTick = mix(paper, lineInk, QuarterTickBlend),
+        AddButtonDisabled = if (light) 0xFFE0D8CD.toInt() else 0xFF39322A.toInt(),
+        Delete = if (light) 0xFF9B4F45.toInt() else 0xFFC9756A.toInt(),
+        Scrim = if (light) 0x661A1814 else 0xAA0B0906.toInt(),
+        LightBackground = light
     )
-}
-
-// The palette on display with its step, as a stop of its own. Shared with the launch warm-up
-// thread, which works out the first one.
-@Volatile
-private var displayed: DaylightStop? = null
-
-internal fun displayedPaletteForMinute(minuteOfDay: Int): PlannerPalette {
-    val minute = minuteOfDay.coerceAtLeast(0).coerceAtMost(TimeSnapper.MinutesPerDay - 1)
-    val step = minute - minute % PaletteStepMinutes
-    return displayed?.takeIf { it.minute == step }?.palette
-        ?: paletteForMinute(step).also { displayed = DaylightStop(step, false, it) }
 }

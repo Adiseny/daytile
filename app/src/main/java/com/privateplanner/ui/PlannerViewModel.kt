@@ -9,19 +9,20 @@ import com.privateplanner.domain.OverlapPolicy
 import com.privateplanner.domain.PlannerBlock
 import com.privateplanner.domain.PlannerBlockOrder
 import com.privateplanner.domain.TimeSnapper
+import com.privateplanner.domain.TodoDay
 import com.privateplanner.domain.isBlankTitle
-import com.privateplanner.domain.sortedIds
 import com.privateplanner.onMain
 import java.time.LocalDate
 import java.util.Collections
 import java.util.Arrays
-import java.util.function.BiConsumer
-import java.util.function.Supplier
+import java.util.function.IntSupplier
+import java.util.function.ObjIntConsumer
 import kotlin.math.abs
 
 // The sheet that is open: its kind, and the minute a new block starts at or the id of the
 // block to rename or act on. One kind with a number, not a type each: a type is a class.
-class PlannerSheet(val kind: Int, val value: Long) {
+// `keepsText` is a new block's that follows a tap on a to-do, which leaves what is typed.
+class PlannerSheet(val kind: Int, val value: Long, val keepsText: Boolean = false) {
     companion object {
         const val Create = 0
         const val Rename = 1
@@ -33,8 +34,21 @@ class PlannerSheet(val kind: Int, val value: Long) {
 // The same each time, so asking for the date sheet while it is open changes nothing.
 private val DateJump = PlannerSheet(PlannerSheet.Date, 0)
 
-// A message above the navigation bar. One for a deleted block holds it, to put it back.
-class PlannerSnackbar(val id: Long, val message: String, val deletedBlock: PlannerBlock? = null)
+// A message above the navigation bar. One for a deleted block holds it, to put it back. One
+// for a to-do holds that and, where it was put on the day, which day and the sheet it was
+// put there from.
+class PlannerSnackbar(
+    val message: String,
+    val deletedBlock: PlannerBlock? = null,
+    val plannedOn: LocalDate? = null,
+    val plannedFrom: PlannerSheet? = null
+) {
+    val ofTodo: Boolean get() = deletedBlock?.date == TodoDay
+
+    // The worker's: whether a to-do's deletion took it off the list. One that had just been put
+    // on the day is not to be put back as well.
+    var tookOff = false
+}
 
 // What the planner shows and everything that changes it. Main thread only: reads and
 // writes run on the worker thread and their results come back here, in the order they ran.
@@ -65,6 +79,10 @@ class PlannerViewModel(
     var blocks: List<PlannerBlock> = Collections.emptyList()
         private set
 
+    // What is still to be done and has no time yet, the newest first.
+    var todos: List<PlannerBlock> = Collections.emptyList()
+        private set
+
     var sheet: PlannerSheet? = null
         private set
 
@@ -92,17 +110,24 @@ class PlannerViewModel(
     // A neighbouring day as it is cached, for a day swipe to show before it is selected.
     fun cachedBlocks(date: LocalDate): List<PlannerBlock>? = dayCache[date]
 
-    // Moves and resizes that are on screen but not yet saved, by block, and likewise blocks
-    // on their way to another day, each as it will be there.
-    private val pendingTimes = LongSparseArray<PlannerBlock>()
-    private val pendingDays = LongSparseArray<PlannerBlock>()
-    private val deletingBlockIds = HashSet<Long>()
+    // What is on screen but not yet saved, by block, each as it will be: moved, resized or put
+    // back. One being deleted is on its way to a day that never comes.
+    private val pending = LongSparseArray<PlannerBlock>()
     private var sheetWriting = false
-    private var undoing = false
 
     init {
         load(selectedDate)
+        // Behind the day, which the first frame waits for.
+        Worker.execute {
+            val read = readTodos()
+            onMain {
+                todos = read
+                if (sheet != null) changed()
+            }
+        }
     }
+
+    private fun readTodos(): List<PlannerBlock> = repository.getBlocksForDate(TodoDay).also(Collections::reverse)
 
     private fun changed() {
         onChange?.run()
@@ -176,41 +201,48 @@ class PlannerViewModel(
     private fun republish(date: LocalDate, quiet: Boolean = false): Boolean =
         dayCache[date]?.let { publish(date, it, quiet) } ?: false
 
-    // A successful, already-snapped time edit exactly matches its preview.
-    // Rejections and legacy unsnapped values still reconcile with the stored day.
+    // A successful deletion, restoration or already-snapped time edit exactly matches its
+    // preview. Rejections and legacy unsnapped values still reconcile with the stored day, or
+    // with both days of a block that goes `to` another.
     private fun write(
         date: LocalDate,
-        action: Supplier<Int>,
+        action: IntSupplier,
         previewed: Boolean = false,
-        done: BiConsumer<Int, List<PlannerBlock>>
+        ofTodo: Boolean = false,
+        to: LocalDate = date,
+        done: ObjIntConsumer<List<PlannerBlock>>
     ) {
         Worker.execute {
-            val result = action.get()
+            val result = action.asInt
             val read = if (previewed && result == PlannerWriteResult.Success) null else repository.getBlocksForDate(date)
+            val there = if (to == date) null else repository.getBlocksForDate(to)
+            val left = if (ofTodo) readTodos() else null
             onMain {
-                done.accept(result, read ?: Collections.emptyList())
-                if (read != null) publish(date, read)
+                if (left != null) todos = left
+                done.accept(read ?: Collections.emptyList(), result)
+                val here = read != null && publish(date, read, quiet = true)
+                if (there != null && publish(to, there, quiet = true) || here) changed()
             }
         }
     }
 
     fun shiftDay(days: Long) {
-        setDate(selectedDate.plusDays(days))
+        selectDay(selectedDate.plusDays(days))
     }
 
     fun returnToToday() {
-        setDate(TimeSnapper.dateOf(TimeSnapper.localNowMillis()))
+        selectDay(TimeSnapper.dateOf(TimeSnapper.localNowMillis()))
     }
 
     // The same day of another week.
     fun shiftWeek(weeks: Long) {
         weekHome = weekHome.plusWeeks(weeks)
-        setDate(selectedDate.plusWeeks(weeks))
+        selectDay(selectedDate.plusWeeks(weeks))
     }
 
     fun jumpTo(date: LocalDate) {
         weekHome = date
-        setDate(date)
+        selectDay(date)
         dismissSheet()
     }
 
@@ -227,12 +259,6 @@ class PlannerViewModel(
         }
         changed()
         load(selectedDate)
-    }
-
-    // One of the week's days becomes the selected one, the week staying on show: a sheet
-    // is about to open for it, or the week to open out into it.
-    fun selectDay(date: LocalDate) {
-        setDate(date)
     }
 
     // Out of the week and into one of its days, by choice.
@@ -270,6 +296,35 @@ class PlannerViewModel(
         sheetWrite(current, title, if (again) start else -1) { repository.createBlock(date, start, title) }
     }
 
+    // On the list instead of the day, the sheet staying as it is for the next.
+    fun createTodo(title: String) {
+        val current = sheet?.takeIf { it.kind == PlannerSheet.Create } ?: return
+        sheetWrite(current, title, -1, next = PlannerSheet(PlannerSheet.Create, current.value)) { repository.createTodo(title) }
+    }
+
+    // A to-do on the day where the sheet is open for, as if it had been typed there and
+    // added with the keyboard's key.
+    fun planTodo(todo: PlannerBlock) {
+        val current = sheet?.takeIf { it.kind == PlannerSheet.Create } ?: return
+        val date = selectedDate
+        val start = current.value.toInt()
+        val added = PlannerSnackbar("Added", todo, date, PlannerSheet(PlannerSheet.Create, current.value, keepsText = true))
+        sheetWrite(current, todo.title, start, added) { repository.createBlock(date, start, todo.title, todo) }
+    }
+
+    // Gone from the list at once and deleted behind, as a block is.
+    fun deleteTodo(todo: PlannerBlock) {
+        todos = todos.filter { it.id != todo.id }
+        val deleted = PlannerSnackbar("Deleted", todo)
+        snackbar = deleted
+        changed()
+        write(selectedDate, {
+            repository.deleteBlock(TodoDay, todo.id).also { deleted.tookOff = it == PlannerWriteResult.Success }
+        }, previewed = true, ofTodo = true) { _, result ->
+            if (result != PlannerWriteResult.Success) showMessage("Could not delete")
+        }
+    }
+
     fun renameBlock(title: String) {
         val current = sheet?.takeIf { it.kind == PlannerSheet.Rename } ?: return
         // A rename sheet is open only over its block's day.
@@ -279,31 +334,39 @@ class PlannerViewModel(
 
     // The sheet for the block after the one just added at `start`, or none where the day
     // has run out.
-    private fun nextInRow(start: Int, written: List<PlannerBlock>): PlannerSheet? {
+    private fun nextInRow(start: Int, written: List<PlannerBlock>, keepsText: Boolean): PlannerSheet? {
         if (start < 0) return null
         // Rows are ordered by start and then ID, with the newest tied start last.
         val end = written.lastOrNull { it.startMinutes == start }?.endMinutes ?: return null
         if (end > TimeSnapper.MinutesPerDay - TimeSnapper.MinimumDurationMinutes) return null
-        return PlannerSheet(PlannerSheet.Create, end.toLong())
+        return PlannerSheet(PlannerSheet.Create, end.toLong(), keepsText)
     }
 
     // A sheet's write keeps running if the sheet goes away meanwhile: the user asked for
-    // it, so a late failure surfaces as a message instead of a silently lost write.
-    private fun sheetWrite(current: PlannerSheet, title: String, rowStart: Int, action: Supplier<Int>) {
+    // it, so a late failure surfaces as a message instead of a silently lost write. One of a
+    // to-do either has the sheet to go on with or says that it was put on the day.
+    private fun sheetWrite(
+        current: PlannerSheet,
+        title: String,
+        rowStart: Int,
+        added: PlannerSnackbar? = null,
+        next: PlannerSheet? = null,
+        action: IntSupplier
+    ) {
         if (title.isBlankTitle() || sheetWriting) return
         sheetWriting = true
         setSheetError(null)
-        write(selectedDate, action) { result, written ->
+        write(selectedDate, action, ofTodo = added != null || next != null) { written, result ->
             sheetWriting = false
             val error = when (result) {
                 PlannerWriteResult.Success -> null
                 PlannerWriteResult.NoSpace,
                 PlannerWriteResult.RejectedOverlap -> "No space here"
-                PlannerWriteResult.InvalidInput -> "Title is too long"
                 else -> "Could not save"
             }
+            if (error == null && added != null) snackbar = added
             if (sheet === current) {
-                if (error == null) showSheet(nextInRow(rowStart, written)) else setSheetError(error)
+                if (error == null) showSheet(next ?: nextInRow(rowStart, written, added != null)) else setSheetError(error)
             } else if (error != null) {
                 showMessage(error)
             }
@@ -311,128 +374,112 @@ class PlannerViewModel(
     }
 
     // Only ever asked for a block on screen, whose displayed copy is what undo restores.
+    // Gone from the screen at once and deleted behind, as a move is saved.
     fun deleteBlock(blockId: Long) {
         val block = block(blockId) ?: return
-        if (!deletingBlockIds.add(blockId)) return
-        pendingTimes.remove(blockId)
-        write(block.date, { repository.deleteBlock(block.date, block.id) }) { result, _ ->
-            deletingBlockIds.remove(blockId)
-            if (result == PlannerWriteResult.Success) {
-                sheet = null
-                sheetError = null
-                snackbar = PlannerSnackbar(System.nanoTime(), "Deleted", block)
-                changed()
+        val gone = block.copy(date = LocalDate.MIN)
+        pending.put(blockId, gone)
+        sheet = null
+        sheetError = null
+        snackbar = PlannerSnackbar("Deleted", block)
+        republish(block.date)
+        write(block.date, { repository.deleteBlock(block.date, blockId) }, previewed = true) { _, result ->
+            if (pending[blockId] === gone) pending.remove(blockId)
+            if (result != PlannerWriteResult.Success) showMessage("Could not delete")
+        }
+    }
+
+    fun undoDelete(from: PlannerSnackbar) {
+        val block = from.deletedBlock
+        if (snackbar !== from || block == null) return
+        if (from.ofTodo) return undoTodo(from, block)
+        pending.put(block.id, block)
+        republish(block.date, quiet = true)
+        clearSnackbar(from)
+        write(block.date, { repository.restoreBlock(block) }, previewed = true) { _, result ->
+            if (pending[block.id] === block) pending.remove(block.id)
+            if (result == PlannerWriteResult.RejectedOverlap) {
+                showMessage("Could not restore; that time is no longer available")
+            } else if (result != PlannerWriteResult.Success) {
+                showMessage("Could not restore")
+            }
+        }
+    }
+
+    // Back on the list, with the sheet open for where it had been put on the day.
+    private fun undoTodo(from: PlannerSnackbar, todo: PlannerBlock) {
+        clearSnackbar(from)
+        val day = from.plannedOn ?: selectedDate
+        write(day, {
+            when {
+                from.plannedOn != null -> repository.moveBlock(day, todo)
+                from.tookOff -> repository.restoreBlock(todo)
+                else -> PlannerWriteResult.Success
+            }
+        }, ofTodo = true) { _, result ->
+            if (result != PlannerWriteResult.Success) {
+                showMessage("Could not restore")
+            } else if (from.plannedFrom != null && sheet?.kind == PlannerSheet.Create && day == selectedDate) {
+                showSheet(from.plannedFrom)
             } else {
-                showMessage("Could not delete")
+                changed()
             }
         }
     }
 
-    fun undoDelete(snackbarId: Long) {
-        val block = snackbar?.takeIf { it.id == snackbarId }?.deletedBlock
-        if (block == null || undoing) return
-        undoing = true
-        write(block.date, { repository.restoreBlock(block) }) { result, _ ->
-            undoing = false
-            when (result) {
-                PlannerWriteResult.Success -> clearSnackbar(snackbarId)
-                PlannerWriteResult.RejectedOverlap -> showMessage("Could not restore; that time is no longer available")
-                else -> showMessage("Could not restore")
-            }
-        }
-    }
-
-    fun clearSnackbar(snackbarId: Long) {
-        if (snackbar?.id != snackbarId) return
+    fun clearSnackbar(from: PlannerSnackbar) {
+        if (snackbar !== from) return
         snackbar = null
         changed()
     }
 
-    fun moveBlock(blockId: Long, startMinutes: Int): Boolean =
-        block(blockId)?.let { moveBlock(it, it.date, startMinutes) } ?: false
-
-    fun resizeBlock(blockId: Long, durationMinutes: Int): Boolean =
-        block(blockId)?.let { resizeBlock(it, durationMinutes) } ?: false
-
     // Blocks of the selected day that were lifted together, by the same number of minutes:
-    // on screen at once and saved behind in one write, all of them or none.
+    // on screen at once and saved behind in one write, all of them or none. The ids are in order.
     fun shiftBlocks(ids: LongArray, deltaMinutes: Int) {
         val date = selectedDate
-        val selected = ids.sortedIds()
-        val pending = arrayOfNulls<PlannerBlock>(selected.size)
+        val shifted = arrayOfNulls<PlannerBlock>(ids.size)
         for (block in blocks) {
-            val index = Arrays.binarySearch(selected, block.id)
+            val index = Arrays.binarySearch(ids, block.id)
             if (index < 0) continue
-            pending[index] = block.copy(startMinutes = block.startMinutes + deltaMinutes).also { pendingTimes.put(block.id, it) }
+            shifted[index] = block.copy(startMinutes = block.startMinutes + deltaMinutes).also { pending.put(block.id, it) }
         }
         republish(date)
-        write(date, { repository.shiftBlocks(date, selected, deltaMinutes) }) { result, _ ->
+        write(date, { repository.shiftBlocks(date, ids, deltaMinutes) }) { _, result ->
             // A later change to one of them has taken that one over.
-            for (index in selected.indices) if (pendingTimes[selected[index]] === pending[index]) pendingTimes.remove(selected[index])
-            if (result == PlannerWriteResult.RejectedOverlap) {
-                showMessage("No space there")
-            } else if (result != PlannerWriteResult.Success) {
-                showMessage("Could not save")
-            }
+            for (index in ids.indices) if (pending[ids[index]] === shifted[index]) pending.remove(ids[index])
+            if (result != PlannerWriteResult.Success) showUnsaved(result)
         }
     }
 
-    fun resizeBlock(block: PlannerBlock, durationMinutes: Int): Boolean {
-        val duration = TimeSnapper.clampDuration(block.startMinutes, TimeSnapper.snapDurationToNearest(durationMinutes))
-        if (duration == block.durationMinutes) return false
-        setTime(block, block.startMinutes, duration)
-        return true
-    }
+    fun resizeBlock(block: PlannerBlock, durationMinutes: Int): Boolean =
+        place(block, block.copy(durationMinutes = TimeSnapper.clampDuration(block.startMinutes, TimeSnapper.snapDurationToNearest(durationMinutes))))
 
-    // To another time of its day or to another day, from the week: on screen at once and
-    // saved behind, as a move within the day is.
-    fun moveBlock(block: PlannerBlock, toDate: LocalDate, startMinutes: Int): Boolean {
-        val start = TimeSnapper.clampStart(TimeSnapper.floorToSnap(startMinutes), block.durationMinutes)
-        if (toDate == block.date) {
-            if (start != block.startMinutes) setTime(block, start, block.durationMinutes)
-            return true
-        }
-        val moved = block.copy(date = toDate, startMinutes = start)
-        pendingTimes.remove(block.id)
-        pendingDays.put(block.id, moved)
-        val fromChanged = republish(block.date, quiet = true)
-        val toChanged = republish(toDate, quiet = true)
-        if (fromChanged || toChanged) changed()
-        Worker.execute {
-            val result = repository.moveToDay(block.date, block.id, toDate, start)
-            val from = repository.getBlocksForDate(block.date)
-            val to = repository.getBlocksForDate(toDate)
-            onMain {
-                // A rejected move breaks the chain. Restore its source now, as
-                // later operations on the missing destination never read it.
-                if (result != PlannerWriteResult.Success || pendingDays[block.id] === moved) pendingDays.remove(block.id)
-                val fromChanged = publish(block.date, from, quiet = true)
-                val toChanged = publish(toDate, to, quiet = true)
-                if (fromChanged || toChanged) changed()
-                if (result == PlannerWriteResult.RejectedOverlap) {
-                    showMessage("No space there")
-                } else if (result != PlannerWriteResult.Success) {
-                    showMessage("Could not save")
-                }
+    // To another time of its day or, from the week, to another day.
+    fun moveBlock(block: PlannerBlock, toDate: LocalDate, startMinutes: Int): Boolean =
+        place(block, block.copy(date = toDate, startMinutes = TimeSnapper.clampStart(TimeSnapper.floorToSnap(startMinutes), block.durationMinutes)))
+
+    // On screen at once and saved behind. A save that fails leaves the block as stored.
+    private fun place(block: PlannerBlock, to: PlannerBlock): Boolean {
+        if (to == block) return false
+        val away = to.date != block.date
+        pending.put(block.id, to)
+        val here = republish(block.date, quiet = true)
+        if (away && republish(to.date, quiet = true) || here) changed()
+        val previewed = !away && OverlapPolicy.isValidCandidate(to.startMinutes, to.durationMinutes)
+        write(block.date, { repository.moveBlock(block.date, to) }, previewed, to = to.date) { _, result ->
+            val failed = result != PlannerWriteResult.Success
+            // A later change to the same block has taken over, and its result settles both. One
+            // made on a day the block never reached cannot: it is dropped with this.
+            if (pending[block.id] === to || failed && away) {
+                pending.remove(block.id)
+                if (failed) showUnsaved(result)
             }
         }
         return true
     }
 
-    // On screen at once and saved behind. A save that fails leaves the day as stored.
-    private fun setTime(block: PlannerBlock, startMinutes: Int, durationMinutes: Int) {
-        val pending = block.copy(startMinutes = startMinutes, durationMinutes = durationMinutes)
-        pendingTimes.put(block.id, pending)
-        republish(block.date)
-        val snapped = OverlapPolicy.isValidCandidate(startMinutes, durationMinutes)
-        write(block.date, { repository.updateTime(block.date, block.id, startMinutes, durationMinutes) }, snapped) { result, _ ->
-            // A later change to the same block has taken over, and its result settles both.
-            if (pendingTimes[block.id] === pending) {
-                pendingTimes.remove(block.id)
-                if (result != PlannerWriteResult.Success) showMessage("Could not save")
-            }
-        }
-    }
+    private fun showUnsaved(result: Int) =
+        showMessage(if (result == PlannerWriteResult.RejectedOverlap) "No space there" else "Could not save")
 
     fun setRemindersOn(on: Boolean) {
         reminders.enabled = on
@@ -447,7 +494,9 @@ class PlannerViewModel(
         showMessage("Turn on notifications in system settings")
     }
 
-    private fun setDate(date: LocalDate) {
+    // With the week on show one of its days may be selected, the week staying as it is: a
+    // sheet is about to open for it, or the week to open out into it.
+    fun selectDay(date: LocalDate) {
         if (date == selectedDate) return
         val sameWeek = week && date.weekStart() == selectedDate.weekStart()
         selectedDate = date
@@ -459,43 +508,24 @@ class PlannerViewModel(
 
     internal fun block(blockId: Long): PlannerBlock? = blocks.firstOrNull { it.id == blockId }
 
-    // A day as read, with what is on screen ahead of its save: a block bound for another
-    // day gone from this one and standing on that one, and moves and resizes within the day.
+    // A day as read, with what is on screen ahead of its save: a block bound for another day
+    // gone from this one and standing on that one, and moves and resizes within the day.
     private fun withPending(date: LocalDate, read: List<PlannerBlock>): List<PlannerBlock> {
-        if (pendingDays.size() == 0 && pendingTimes.size() == 0) return read
         var merged: ArrayList<PlannerBlock>? = null
-        var moved = false
-        for (index in 0 until pendingDays.size()) {
-            val bound = pendingDays.valueAt(index)
-            val at = (merged ?: read).indexOfFirst { it.id == bound.id }
-            // Here and staying, or neither here nor coming.
-            if ((at >= 0) == (bound.date == date)) continue
-            val changed = merged ?: ArrayList(read).also { merged = it }
-            if (at >= 0) {
-                changed.removeAt(at)
-            } else {
-                changed.add(bound)
-                moved = true
-            }
+        for (index in 0 until pending.size()) {
+            val bound = pending.valueAt(index)
+            val at = read.indexOfFirst { it.id == bound.id }
+            if (at < 0 && bound.date != date) continue
+            val blocks = merged ?: ArrayList(read).also { merged = it }
+            if (at >= 0) blocks.remove(read[at])
+            if (bound.date == date) blocks.add(if (at < 0) bound else bound.copy(title = read[at].title))
         }
-        val blocks = merged ?: read
-        for (index in blocks.indices) {
-            val block = blocks[index]
-            val pending = pendingTimes[block.id] ?: pendingDays[block.id] ?: continue
-            // A rejected cross-day move may leave a later edit pending on the
-            // destination. It must never leak back to the original day.
-            if (pending.date != date) continue
-            if (pending.startMinutes == block.startMinutes && pending.durationMinutes == block.durationMinutes) continue
-            if (merged == null) merged = ArrayList(blocks)
-            if (pending.startMinutes != block.startMinutes) moved = true
-            merged[index] = if (pending.title == block.title) pending else pending.copy(title = block.title)
-        }
-        if (moved) merged?.sortWith(PlannerBlockOrder)
-        return merged ?: blocks
+        merged?.sortWith(PlannerBlockOrder)
+        return merged ?: read
     }
 
     private fun showMessage(message: String) {
-        snackbar = PlannerSnackbar(System.nanoTime(), message)
+        snackbar = PlannerSnackbar(message)
         changed()
     }
 

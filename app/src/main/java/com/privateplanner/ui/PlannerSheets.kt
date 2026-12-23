@@ -3,20 +3,18 @@ package com.privateplanner.ui
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
-import android.graphics.Path
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.os.Build
 import android.text.Editable
 import android.text.InputFilter
 import android.text.InputType
+import android.text.TextUtils
 import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.ActionMode
 import android.view.ContextThemeWrapper
 import android.view.Gravity
-import android.view.ViewGroup.LayoutParams.MATCH_PARENT
-import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.KeyEvent
 import android.view.Menu
 import android.view.MenuItem
@@ -26,6 +24,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
+import android.widget.LinearLayout
 import com.privateplanner.R
 import com.privateplanner.domain.MaxTitleLength
 import com.privateplanner.domain.PlannerBlock
@@ -38,7 +37,6 @@ import java.time.format.TextStyle
 import java.util.Locale
 import java.util.function.Consumer
 import kotlin.math.ceil
-import kotlin.math.max
 import kotlin.math.min
 
 // Called on the launch warm-up thread: loads the month and weekday text the date sheet
@@ -48,14 +46,14 @@ internal fun prepareDateSheet(locale: Locale, date: LocalDate) {
     DayOfWeek.MONDAY.getDisplayName(TextStyle.NARROW, locale)
 }
 
-private fun weighted(height: Int = WRAP_CONTENT) = Flow.Cell(0, height, 1f)
-
 // Material's placeholder colour (onSurfaceVariant) for each polarity.
 private const val PlaceholderOnLight = 0xFF49454F.toInt()
 private const val PlaceholderOnDark = 0xFFCAC4D0.toInt()
 
 // The platform's text field, kept to plain text: no spell-check underlines, and a selection
 // toolbar that does not offer to share the title with another app.
+private const val Placeholder = "What's happening?"
+
 private class TitleInput(context: Context) : EditText(context), ActionMode.Callback {
     init {
         // The platform offers the device's text actions (Read aloud, where there is one) only
@@ -88,8 +86,19 @@ private class TitleInput(context: Context) : EditText(context), ActionMode.Callb
     override fun onTextContextMenuItem(id: Int) =
         super.onTextContextMenuItem(if (id == android.R.id.paste) android.R.id.pasteAsPlainText else id)
 
+    // Where it has too little room the placeholder ends in an ellipsis, not part way through
+    // a letter, and is still read out whole.
+    override fun onSizeChanged(width: Int, height: Int, oldWidth: Int, oldHeight: Int) {
+        super.onSizeChanged(width, height, oldWidth, oldHeight)
+        val fitted = TextUtils.ellipsize(Placeholder, paint, (width - paddingLeft - paddingRight).toFloat(), TextUtils.TruncateAt.END)
+        // Setting it, even to what it is, asks for another layout.
+        if (fitted != hint) hint = fitted
+    }
+
     override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
         super.onInitializeAccessibilityNodeInfo(info)
+        info.hintText = Placeholder
+        if (length() == 0) info.text = Placeholder
         info.error = problem
         info.isContentInvalid = problem != null
     }
@@ -107,18 +116,29 @@ internal class InputSheet(
     private val onSubmit: Consumer<String>,
     // What the keyboard's own key does with the title, blank or not, where that is not what
     // the button does: then the key is the keyboard's Next.
-    private val onKey: Consumer<String>? = null
-) : Flow(context, vertical = true) {
+    private val onKey: Consumer<String>? = null,
+    // What the button beside does with a title typed: put it on the list for later. With
+    // nothing typed it takes back the last change to the list, while there is one to take back.
+    private val onLater: Consumer<String>? = null,
+    private val onUndo: Runnable? = null
+) : LinearLayout(context) {
     private val theme = if (colours.LightBackground) R.style.Theme_Daytile_Day else R.style.Theme_Daytile_Night
     private val input = TitleInput(ContextThemeWrapper(context, theme))
-    private val label = Label(context, LabelLarge, 0, lineBox = true)
     private val button = PlannerButton(context, colours.Sheet, 24f, pillHeight = 48f)
+    private val line = Flow(context)
+    private val aside = PlannerButton(context, colours.PrimaryText, 12f, pillHeight = 48f)
     private val error = Label(context, BodyMedium, colours.Delete)
+    private val arrow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = colours.MutedText
+        strokeWidth = context.dp(2f)
+        strokeCap = Paint.Cap.ROUND
+    }
     private val keyboard = context.getSystemService(InputMethodManager::class.java)
 
     val text: String get() = input.text.toString()
 
     init {
+        orientation = VERTICAL
         setPadding(context.px(14f), context.px(10f), context.px(14f), context.px(16f))
         input.apply {
             background = null
@@ -137,7 +157,7 @@ internal class InputSheet(
             minimumHeight = context.px(56f)
             setTextColor(colours.PrimaryText)
             setHintTextColor(if (colours.LightBackground) PlaceholderOnLight else PlaceholderOnDark)
-            hint = "What's happening?"
+            hint = Placeholder
             // Sentences, corrections, Done.
             inputType = InputType.TYPE_CLASS_TEXT or
                 InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or
@@ -152,6 +172,7 @@ internal class InputSheet(
                 override fun afterTextChanged(text: Editable?) {
                     typeface = if (text.isNullOrEmpty()) Typeface.DEFAULT else Typeface.DEFAULT_BOLD
                     submittable(!text.isBlankTitle())
+                    showAside()
                 }
             })
             // Done on the keyboard arrives once, with no event; Enter on a physical
@@ -163,16 +184,16 @@ internal class InputSheet(
                 true
             }
         }
-        label.text = buttonLabel
-        button.pill.addView(label)
+        button.label.text = buttonLabel
         button.setOnClickListener { submit() }
-        addView(
-            Flow(context, centred = true).apply {
-                addView(input, weighted())
-                addView(button, Cell(WRAP_CONTENT, context.px(48f)).apply { leftMargin = context.px(10f) })
-            },
-            Cell(MATCH_PARENT)
-        )
+        line.addView(input, Flow.Cell(0))
+        line.addView(button, Flow.Cell(height = context.px(48f), before = context.px(10f)))
+        addView(line)
+        aside.accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
+        aside.setOnClickListener {
+            val typed = text
+            if (typed.isBlankTitle()) onUndo?.run() else onLater?.accept(typed)
+        }
         error.setPadding(context.px(16f), context.px(2f), context.px(8f), 0)
         error.visibility = GONE
         addView(error)
@@ -188,7 +209,43 @@ internal class InputSheet(
     private fun submittable(yes: Boolean) {
         button.isEnabled = yes
         button.container = if (yes) colours.PrimaryText else colours.AddButtonDisabled
-        label.colour = if (yes) colours.Sheet else colours.MutedText
+        button.label.colour = if (yes) colours.Sheet else colours.MutedText
+    }
+
+    // The last change to the list, for as long as it can be taken back.
+    var undoable: String? = null
+        set(value) {
+            field = value
+            showAside()
+        }
+
+    private fun showAside() {
+        val typed = !input.text.isBlankTitle()
+        if (onLater == null || !typed && undoable == null) return line.removeView(aside)
+        aside.label.text = if (typed) "Later" else "Undo"
+        aside.label.colour = if (typed) colours.PrimaryText else colours.Delete
+        aside.contentDescription = if (typed) "Later, keep on the list" else "$undoable, undo"
+        if (aside.parent == null) line.addView(aside, 1, Flow.Cell(height = context.px(48f)))
+    }
+
+    // Whether more of the list is behind the box: an arrow in the middle of its edge, where
+    // the tiles go behind it. It is a sign and no button.
+    var more = false
+        set(value) {
+            if (field == value) return
+            field = value
+            invalidate()
+        }
+
+    override fun dispatchDraw(canvas: Canvas) {
+        super.dispatchDraw(canvas)
+        if (!more) return
+        val middle = width / 2f
+        val reach = context.dp(7f)
+        val top = context.dp(7.5f)
+        val tip = context.dp(12.5f)
+        canvas.drawLine(middle - reach, top, middle, tip, arrow)
+        canvas.drawLine(middle, tip, middle + reach, top, arrow)
     }
 
     // Emptied for the next block of a row, the keyboard staying up.
@@ -229,15 +286,16 @@ internal class ActionsSheet(
     colours: PlannerPalette,
     onRename: OnClickListener,
     onDelete: OnClickListener
-) : Flow(context, centred = true) {
+) : Flow(context) {
     private val title = Label(context, TitleMedium, colours.PrimaryText, maxLines = 1, ellipsis = true)
     private val time = Label(context, BodyMedium, colours.MutedText, maxLines = 1, ellipsis = true)
-    private val rename = Flow(context, vertical = true)
+    private val rename = LinearLayout(context)
     private val delete = PlannerButton(context, colours.PrimaryText, 12f, pillHeight = 48f)
 
     init {
         setPadding(context.px(14f), context.px(12f), context.px(10f), context.px(12f))
         rename.apply {
+            orientation = LinearLayout.VERTICAL
             minimumHeight = context.px(56f)
             setPadding(context.px(8f), context.px(6f), context.px(8f), context.px(6f))
             rippleOver(colours.PrimaryText, context.dp(8f))
@@ -246,10 +304,11 @@ internal class ActionsSheet(
             time.setPadding(0, context.px(2f), 0, 0)
             addView(time)
         }
-        addView(rename, weighted())
-        delete.pill.addView(Label(context, LabelLarge, colours.Delete).apply { text = "Delete" })
+        addView(rename, Cell(0))
+        delete.label.text = "Delete"
+        delete.label.colour = colours.Delete
         delete.setOnClickListener(onDelete)
-        addView(delete, Cell(WRAP_CONTENT, context.px(48f)))
+        addView(delete, Cell(height = context.px(48f)))
     }
 
     fun bind(block: PlannerBlock) {
@@ -260,37 +319,22 @@ internal class ActionsSheet(
     }
 }
 
-// The bell of res/drawable/ic_bell.xml (the notification icon), stroked from the same path
-// in its 24-unit viewport, with a slash through it while reminders are off.
+// The notification's own bell, with a slash through it while reminders are off.
 private class Bell(context: Context) : View(context) {
-    private val path = Path().apply {
-        moveTo(12f, 3.2f)
-        cubicTo(8.9f, 3.2f, 6.8f, 5.6f, 6.8f, 9f)
-        rLineTo(0f, 3.6f)
-        lineTo(5.2f, 15.4f)
-        rLineTo(13.6f, 0f)
-        rLineTo(-1.6f, -2.8f)
-        lineTo(17.2f, 9f)
-        rCubicTo(0f, -3.4f, -2.1f, -5.8f, -5.2f, -5.8f)
-        close()
-        // The clapper: the lower half of a circle of radius 1.9 about (12, 18.1).
-        arcTo(10.1f, 16.2f, 13.9f, 20f, 180f, -180f, true)
-    }
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 1.6f
-        strokeCap = Paint.Cap.ROUND
-        strokeJoin = Paint.Join.ROUND
-    }
+    private val icon = context.getDrawable(R.drawable.ic_bell)!!
+    private val slash = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
     var colour = 0
     var slashed = false
 
     override fun onDraw(canvas: Canvas) {
-        val scale = min(width, height) / 24f
-        canvas.scale(scale, scale)
-        paint.color = colour
-        canvas.drawPath(path, paint)
-        if (slashed) canvas.drawLine(4.6f, 4.6f, 19.4f, 19.4f, paint)
+        icon.setTint(colour)
+        icon.setBounds(0, 0, width, height)
+        icon.draw(canvas)
+        if (!slashed) return
+        val unit = width / 24f
+        slash.color = colour
+        slash.strokeWidth = 1.6f * unit
+        canvas.drawLine(4.6f * unit, 4.6f * unit, 19.4f * unit, 19.4f * unit, slash)
     }
 }
 
@@ -325,23 +369,12 @@ private class DayCell(context: Context, private val colours: PlannerPalette, pri
     }
 
     override fun onDraw(canvas: Canvas) {
-        val paint = TilePaint
         val inset = context.px(3f).toFloat()
         val radius = min(width - 2 * inset, height - 2 * inset) / 2f
         if (isSelected) {
-            paint.style = Paint.Style.FILL
-            paint.color = colours.PrimaryText
-            canvas.drawRoundRect(inset, inset, width - inset, height - inset, radius, radius, paint)
+            canvas.box(inset, inset, width - inset, height - inset, radius, colours.PrimaryText)
         } else if (today) {
-            val stroke = ceil(context.dp(1f))
-            val half = stroke / 2
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = stroke
-            paint.color = colours.HourLine
-            canvas.drawRoundRect(
-                inset + half, inset + half, width - inset - half, height - inset - half,
-                max(radius - half, 0f), max(radius - half, 0f), paint
-            )
+            canvas.outline(inset, inset, width - inset, height - inset, radius, context.dp(1f), colours.HourLine)
         }
         numbers.draw(canvas, number, width, 0, height, if (isSelected) colours.Sheet else colours.PrimaryText)
     }
@@ -357,72 +390,69 @@ internal class DateSheet(
     visibleMonth: YearMonth?,
     onToggleReminders: OnClickListener,
     private val onSelect: Consumer<LocalDate>
-) : Flow(context, vertical = true) {
+) : LinearLayout(context) {
     private val locale = resources.configuration.locales[0]
     private val monthTitle = Label(
-        context, TitleMedium, colours.PrimaryText, gravity = Gravity.CENTER_HORIZONTAL, centred = true
+        context, TitleMedium, colours.PrimaryText, centred = true
     )
     private val numbers = DayNumbers(context.textPaint(BodyMedium))
     private val cells = Array(42) { DayCell(context, colours, numbers) }
     private val bell = Bell(context)
-    private val remindersLabel = Label(context, LabelLarge, 0, lineBox = true).apply { text = "Reminders" }
     private val reminders = PlannerButton(context, colours.PrimaryText, 15f)
 
     var visibleMonth: YearMonth = visibleMonth ?: YearMonth.from(selectedDate)
         private set
 
     init {
+        orientation = VERTICAL
         setPadding(context.px(18f), context.px(16f), context.px(18f), context.px(16f))
         addView(
-            Flow(context, centred = true).apply {
-                addView(chevron("\u2039", "Previous month", -1), Cell(context.px(48f), context.px(48f)))
-                addView(monthTitle, weighted())
-                addView(chevron("\u203A", "Next month", 1), Cell(context.px(48f), context.px(48f)))
-            },
-            Cell(MATCH_PARENT)
+            Flow(context).apply {
+                addView(chevron("\u2039", "Previous month", -1), Flow.Cell(context.px(48f), context.px(48f)))
+                addView(monthTitle, Flow.Cell(0))
+                addView(chevron("\u203A", "Next month", 1), Flow.Cell(context.px(48f), context.px(48f)))
+            }
         )
         addView(
             Flow(context).apply {
+                setPadding(0, context.px(10f), 0, 0)
                 for (day in DayOfWeek.values()) {
                     val label = Label(
-                        context, BodyMedium, colours.MutedText, gravity = Gravity.CENTER_HORIZONTAL, centred = true
+                        context, BodyMedium, colours.MutedText, centred = true
                     )
                     label.text = day.getDisplayName(TextStyle.NARROW, locale)
-                    addView(label, weighted())
+                    addView(label, Flow.Cell(0))
                 }
-            },
-            Cell(MATCH_PARENT).apply { topMargin = context.px(10f) }
+            }
         )
         for (row in 0 until 6) {
             addView(
                 Flow(context).apply {
-                    for (column in 0 until 7) addView(cells[row * 7 + column], weighted(context.px(48f)))
-                },
-                Cell(MATCH_PARENT)
+                    for (column in 0 until 7) addView(cells[row * 7 + column], Flow.Cell(0, context.px(48f)))
+                }
             )
         }
-        reminders.pill.apply {
-            addView(bell, Cell(context.px(18f), context.px(18f)))
-            addView(remindersLabel, Cell().apply { leftMargin = context.px(7f) })
-        }
+        reminders.pill.addView(bell, 0, Flow.Cell(context.px(18f), context.px(18f)))
+        reminders.label.text = "Reminders"
+        reminders.label.setPadding(context.px(7f), 0, 0, 0)
         reminders.contentDescription = "Reminders"
         reminders.setOnClickListener(onToggleReminders)
         val todayButton = PlannerButton(context, colours.PrimaryText, 12f)
-        todayButton.pill.addView(Label(context, LabelLarge, colours.PrimaryText, lineBox = true).apply { text = "Today" })
+        todayButton.label.text = "Today"
         todayButton.setOnClickListener { onSelect.accept(today) }
         addView(
-            Flow(context, centred = true).apply {
+            Flow(context).apply {
+                setPadding(0, context.px(8f), 0, 0)
                 addView(reminders)
-                addView(View(context), weighted(0))
+                addView(View(context), Flow.Cell(0, 0))
                 addView(todayButton)
-            },
-            Cell(MATCH_PARENT).apply { topMargin = context.px(8f) }
+            }
         )
         showMonth()
     }
 
     private fun chevron(glyph: String, description: String, months: Long): View =
-        Label(context, ChevronText, colours.PrimaryText, gravity = Gravity.CENTER, lineBox = true).apply {
+        Label(context, ChevronText, colours.PrimaryText, centred = true, lineBox = true).apply {
             text = glyph
             contentDescription = description
             rippleOver(colours.PrimaryText, context.dp(8f))
@@ -457,7 +487,7 @@ internal class DateSheet(
         bell.colour = colour
         bell.slashed = !on
         bell.invalidate()
-        remindersLabel.colour = colour
+        reminders.label.colour = colour
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) reminders.stateDescription = if (on) "On" else "Off"
     }
 }

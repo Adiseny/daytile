@@ -12,6 +12,8 @@ Download the APK from the [latest GitHub release](https://github.com/Adiseny/day
 
 Tap an empty time to add a block. The keyboard's own key adds it and stays for the next one, which starts where the last ended; the Add button adds it and closes. Tap a block for its actions, hold and drag it to move it, or drag its lower handle to resize it. Swipe horizontally to change day and tap the date heading to jump further.
 
+For something with no time yet, type it and tap Later. It waits as a tile above the text box whenever you add a block: tap it to put it on the day at the time you picked, or swipe it sideways to delete it. Undo takes either back.
+
 To move several blocks at once, hold two of them together: both lift and stay lifted. Tap others to lift them too, then drag any lifted block up or down, and they all move together. A tap on empty time or Back puts them down where they were.
 
 Pinch in to see the week the day is in, and pinch out to go back to the day you were on. In the week, swipe horizontally to change week, tap a date to open that day, tap an empty time to add a block to that day, hold a block to move it to another day or time, and hold its lower edge to make it longer or shorter.

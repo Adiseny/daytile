@@ -99,7 +99,7 @@ class PlannerWindowingTest : PlannerTestHost() {
                     scroll = Math.round(minute / 60f * shown.hourPx)
                     shown.scrolled()
                     settle(shown, width)
-                    // WeekScroll clips the heading. Check the exposed area
+                    // The week clips itself beneath the heading. Check the exposed area
                     // independently, including both edges of the window.
                     val visible = shown.descendants().filterIsInstance<WeekTile>().map { it.block.id }.toSet()
                     for (day in rows) for (block in day) {

@@ -26,84 +26,21 @@ class TimelineGeometryTest {
 
     @Test
     fun resizeZoneUsesCentredLaneAndBottomAreaForLongBlocks() {
-        assertTrue(
-            TimelineGeometry.isInResizeZone(
-                x = 50f,
-                yInVisual = 105f,
-                blockWidthPx = 100f,
-                visualHeightPx = 120f,
-                durationMinutes = 60,
-                laneFraction = 0.24f,
-                minimumTouchTargetPx = 48f,
-                quickResizeMaxDurationMinutes = 30
-            )
-        )
-        assertFalse(
-            TimelineGeometry.isInResizeZone(
-                x = 10f,
-                yInVisual = 105f,
-                blockWidthPx = 100f,
-                visualHeightPx = 120f,
-                durationMinutes = 60,
-                laneFraction = 0.24f,
-                minimumTouchTargetPx = 48f,
-                quickResizeMaxDurationMinutes = 30
-            )
-        )
-        assertFalse(
-            TimelineGeometry.isInResizeZone(
-                x = 50f,
-                yInVisual = 20f,
-                blockWidthPx = 100f,
-                visualHeightPx = 120f,
-                durationMinutes = 60,
-                laneFraction = 0.24f,
-                minimumTouchTargetPx = 48f,
-                quickResizeMaxDurationMinutes = 30
-            )
-        )
+        assertTrue(isInResizeZone(50f, 105f, 100f, 120f, 60, 1f))
+        assertFalse(isInResizeZone(10f, 105f, 100f, 120f, 60, 1f))
+        assertFalse(isInResizeZone(50f, 20f, 100f, 120f, 60, 1f))
     }
 
     @Test
     fun resizeHandleHitAreaIsSmallCentredAndNearVisibleBar() {
-        assertTrue(
-            TimelineGeometry.isInResizeHandle(
-                x = 50f,
-                yInVisual = 115f,
-                blockWidthPx = 100f,
-                visualHeightPx = 120f,
-                handleHitWidthPx = 44f,
-                handleHitHeightPx = 18f,
-                handleBottomPaddingPx = 3f
-            )
-        )
-        assertFalse(
-            TimelineGeometry.isInResizeHandle(
-                x = 20f,
-                yInVisual = 115f,
-                blockWidthPx = 100f,
-                visualHeightPx = 120f,
-                handleHitWidthPx = 44f,
-                handleHitHeightPx = 18f,
-                handleBottomPaddingPx = 3f
-            )
-        )
-        assertFalse(
-            TimelineGeometry.isInResizeHandle(
-                x = 50f,
-                yInVisual = 95f,
-                blockWidthPx = 100f,
-                visualHeightPx = 120f,
-                handleHitWidthPx = 44f,
-                handleHitHeightPx = 18f,
-                handleBottomPaddingPx = 3f
-            )
-        )
+        assertTrue(isInResizeHandle(50f, 115f, 100f, 120f, 1f))
+        assertFalse(isInResizeHandle(20f, 115f, 100f, 120f, 1f))
+        assertFalse(isInResizeHandle(50f, 95f, 100f, 120f, 1f))
     }
 
     @Test
     fun edgeAutoScrollIsZeroInMiddleAndDirectionalNearEdges() {
-        fun delta(y: Float) = TimelineGeometry.edgeAutoScrollDelta(
+        fun delta(y: Float) = edgeAutoScrollDelta(
             pointerViewportY = y,
             visibleTopPx = 100f,
             visibleBottomPx = 800f,
@@ -121,7 +58,7 @@ class TimelineGeometryTest {
 
     @Test
     fun edgeAutoScrollReachesFullSpeedAtTheVisibleEdges() {
-        fun delta(y: Float) = TimelineGeometry.edgeAutoScrollDelta(
+        fun delta(y: Float) = edgeAutoScrollDelta(
             pointerViewportY = y,
             visibleTopPx = 100f,
             visibleBottomPx = 800f,

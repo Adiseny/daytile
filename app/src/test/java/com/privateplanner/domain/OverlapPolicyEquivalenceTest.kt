@@ -52,4 +52,24 @@ class OverlapPolicyEquivalenceTest {
         assertEquals(1440, TimeSnapper.snapDurationToNearest(Int.MAX_VALUE))
         assertEquals(10, TimeSnapper.snapDurationToNearest(Int.MIN_VALUE))
     }
+
+    // Saves read the whole day where they once asked only for what lay across the new place.
+    @Test
+    fun theWholeDayGivesTheSameAnswersAsOnlyTheBlocksAcrossThePlace() {
+        val random = Random(20261222)
+        repeat(4_000) {
+            val snapped = random.nextBoolean()
+            val day = List(random.nextInt(40)) { index ->
+                val start = if (snapped) random.nextInt(284) * 5 else random.nextInt(1430)
+                val length = if (snapped) 10 + random.nextInt(30) * 5 else 1 + random.nextInt(170)
+                PlannerBlock(index + 1L, LocalDate.of(2026, 5, 29), "", start, minOf(length, 1440 - start))
+            }
+            val id = random.nextInt(41).toLong()
+            val start = random.nextInt(287) * 5
+            val duration = TimeSnapper.clampDuration(start, 10 + random.nextInt(40) * 5)
+            val across = day.filter { it.id != id && it.startMinutes < start + duration && it.endMinutes > start }
+            assertEquals(OverlapPolicy.from(across, id).canPlace(start, duration), OverlapPolicy.from(day, id).canPlace(start, duration))
+            assertEquals(OverlapPolicy.from(across, id).largestValidDuration(start, duration), OverlapPolicy.from(day, id).largestValidDuration(start, duration))
+        }
+    }
 }

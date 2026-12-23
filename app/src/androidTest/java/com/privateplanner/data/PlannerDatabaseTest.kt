@@ -1,6 +1,8 @@
 package com.privateplanner.data
 
+import com.privateplanner.ui.inTransaction
 import com.privateplanner.domain.PlannerBlock
+import com.privateplanner.domain.TodoDay
 import android.content.Context
 import android.database.sqlite.SQLiteConstraintException
 import android.database.sqlite.SQLiteDatabase
@@ -34,7 +36,7 @@ class PlannerDatabaseTest {
         }
         val order = compareBy<PlannerBlock> { it.date }.thenBy { it.startMinutes }.thenBy { it.id }
         try {
-            database.withTransaction { blocks.forEach { database.insertBlock(it) } }
+            database.inTransaction { blocks.forEach { database.insertBlock(it) } }
             for (day in -3L..4L) {
                 for (minute in listOf(-1, 0, 1, 60, 61, 715, 720, 1430, 1440)) {
                     val next = blocks.filter {
@@ -75,24 +77,15 @@ class PlannerDatabaseTest {
             dao.insertBlock(PlannerBlock(date = LocalDate.ofEpochDay(day + 1), title = "Gym", startMinutes = 540, durationMinutes = 30))
 
             assertEquals(listOf(1L, 2L), dao.getBlocksForDate(day).map { it.id })
-            // start + duration is compared as a number: 9:30-9:45 lies inside Focus, and
-            // 10:00-12:00 only touches both blocks' ends.
-            assertEquals(listOf(1L), dao.getPotentiallyOverlappingBlocks(day, 570, 585, 0).map { it.id })
-            assertEquals(emptyList<Long>(), dao.getPotentiallyOverlappingBlocks(day, 570, 585, 1).map { it.id })
-            assertEquals(emptyList<Long>(), dao.getPotentiallyOverlappingBlocks(day, 600, 720, 0).map { it.id })
-            assertEquals(720, dao.getNextStartMinutes(day, 540))
-            assertNull(dao.getNextStartMinutes(day, 720))
             assertEquals(60, dao.getLatestPreviousDurationForTitle("FOCUS", day + 1, 540))
             assertNull(dao.getLatestPreviousDurationForTitle("Focus", day, 540))
             assertEquals((day + 1) * 1440 + 540, dao.getNextStart(day, 721))
             assertNull(dao.getNextStart(day + 1, 541))
-            assertEquals(listOf(1L), dao.getBlocksStartingAt(day, 540).map { it.id })
-            assertEquals(1, dao.updateTime(day, 2, 750, 30))
+            assertEquals(1, dao.moveBlock(dao.getBlock(day, 2)!!, day, 750, 30))
             assertEquals(1, dao.updateTitle(day, 2, "Late lunch"))
             assertEquals(0, dao.updateTitle(day, 99, "Missing"))
             // A block is its day's: the same id on another day is another block's.
             assertEquals(0, dao.updateTitle(day + 1, 2, "Wrong day"))
-            assertEquals(0, dao.updateTime(day + 1, 2, 0, 10))
             assertEquals(0, dao.deleteBlock(day + 1, 2))
             assertNull(dao.getBlock(day + 1, 2))
             assertEquals(PlannerBlock(2, LocalDate.ofEpochDay(day), "Late lunch", 750, 30), dao.getBlock(day, 2))
@@ -110,7 +103,6 @@ class PlannerDatabaseTest {
             dao.insertBlock(PlannerBlock(3, LocalDate.ofEpochDay(day + 1), "Gym", 540, 30))
             dao.insertBlock(PlannerBlock(date = LocalDate.ofEpochDay(day + 1), title = "Run", startMinutes = 540, durationMinutes = 30))
             assertEquals(listOf(3L, 4L, 5L), dao.getBlocksForDate(day + 1).map { it.id })
-            assertEquals(listOf(3L, 4L, 5L), dao.getBlocksStartingAt(day + 1, 540).map { it.id })
             assertEquals(listOf(2L), dao.getBlocksForDate(day).map { it.id })
             assertTrue(dao.getBlocksForDate(day + 2).isEmpty())
             // To another day: the block is that day's from then on, with its id and title.
@@ -215,7 +207,7 @@ class PlannerDatabaseTest {
                     }
                 }
             }
-            database.withTransaction {
+            database.inTransaction {
                 repeat(count - 7) { database.deleteBlock(firstDay + it / 7, firstId + it) }
             }
             assertTrue("Deleting history must return unused pages", file.length() < oldBytes / 20)
@@ -445,10 +437,33 @@ class PlannerDatabaseTest {
             dao.insertBlock(PlannerBlock(date = LocalDate.ofEpochDay(0), title = "Midnight", startMinutes = 0, durationMinutes = 10))
             assertEquals(-10L, dao.getNextStart(-1, 1430))
             assertEquals(0L, dao.getNextStart(0, 0))
-            assertEquals(0, dao.getNextStartMinutes(0, -1))
-            assertNull(dao.getNextStartMinutes(0, 0))
             assertNull(dao.getNextStart(0, 1))
             assertNull(dao.getLatestPreviousDurationForTitle("Absent", 0, 0))
+        } finally {
+            database.close()
+        }
+    }
+
+    // A to-do is a row of the same table, on a day before every other, that no question about
+    // the days themselves may find.
+    @Test
+    fun todosKeepOutOfEveryOtherQueryAndOfTheRemindersToo() {
+        val database = PlannerDatabase(ApplicationProvider.getApplicationContext(), name = null)
+        try {
+            val repository = PlannerRepository(database)
+            val day = LocalDate.of(2026, 5, 29)
+            assertEquals(PlannerWriteResult.Success, repository.createTodo("Focus"))
+            assertEquals(PlannerWriteResult.Success, repository.createTodo("Second"))
+            val todo = repository.getBlocksForDate(TodoDay).first()
+            assertEquals(PlannerBlock(1, TodoDay, "Focus", 0, 0), todo)
+            assertNull(database.getLatestPreviousDurationForTitle("focus", day.toEpochDay(), 540))
+            assertNull(database.getNextStart(LocalDate.of(1900, 1, 1).toEpochDay(), 0))
+            assertTrue(repository.getBlocksForDate(LocalDate.ofEpochDay(-1)).isEmpty())
+            assertEquals(PlannerWriteResult.Success, repository.createBlock(day, 540, todo.title, todo))
+            assertEquals(todo.copy(date = day, startMinutes = 540, durationMinutes = 60), repository.getBlocksForDate(day).single())
+            assertEquals(PlannerWriteResult.Success, repository.moveBlock(day, todo))
+            assertEquals(listOf("Focus", "Second"), repository.getBlocksForDate(TodoDay).map { it.title })
+            assertTrue(repository.getBlocksForDate(day).isEmpty())
         } finally {
             database.close()
         }
@@ -462,7 +477,7 @@ class PlannerDatabaseTest {
         try {
             dao.insertBlock(original.copy(id = 0))
             try {
-                database.withTransaction {
+                database.inTransaction {
                     dao.updateTitle(0, 1, "Changed")
                     dao.insertBlock(original.copy(id = 0, title = "New", startMinutes = 120))
                     assertEquals(listOf(1L, 2L), dao.getBlocksForDate(0).map { it.id })

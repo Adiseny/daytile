@@ -1,5 +1,7 @@
 package com.privateplanner.ui
 
+import android.animation.Animator
+import android.animation.ObjectAnimator
 import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.drawable.Drawable
@@ -7,15 +9,27 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.os.Build
 import android.util.StateSet
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.animation.DecelerateInterpolator
+import android.widget.ScrollView
+import kotlin.math.ceil
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.sign
+
+// As the platform has it: after this long without a movement, a finger has stopped.
+private const val StoppedMillis = 40L
 
 internal fun roundedRect(colour: Int, radius: Float): GradientDrawable = GradientDrawable().apply {
     setColor(colour)
     cornerRadius = radius
 }
+
+// With a line around it, a whole number of pixels thick.
+internal fun Context.outlined(colour: Int, outline: Int, radius: Float): GradientDrawable =
+    roundedRect(colour, dp(radius)).apply { setStroke(ceil(dp(1f)).toInt(), outline) }
 
 // The platform's ripple answers every change of state, a window gaining focus included,
 // with a background animation that has nothing to show unless it is focused or hovered, and
@@ -43,142 +57,125 @@ internal fun View.rippleOver(contentColour: Int, radius: Float) {
     foreground = ripple(contentColour, roundedRect(-1, radius))
 }
 
-// Children one after another, across or down. Weighted children share what the others
-// leave, to the pixel; `centred` centres each on the other axis and `packed` centres the
-// run as a whole, an odd pixel going after rather than before. The platform's own layouts
-// round the other way, which would move text by a pixel.
-internal open class Flow(
-    context: Context,
-    private val vertical: Boolean = false,
-    private val centred: Boolean = false,
-    private val packed: Boolean = false
-) : ViewGroup(context) {
-    class Cell(width: Int = WRAP_CONTENT, height: Int = WRAP_CONTENT, val weight: Float = 0f) : MarginLayoutParams(width, height)
+// Lets go of a finger that has stopped where it is. The platform goes by the last movement it
+// was told of, however long ago: nothing is sent while a mouse, or a finger, is quite still.
+internal open class PlannerScroll(context: Context) : ScrollView(context) {
+    private var movedAt = 0L
+    protected var stopped = false
+        private set
+    private var raising: Animator? = null
+
+    init {
+        isVerticalScrollBarEnabled = false
+    }
+
+    // Up to there, or to the end where that comes first. The platform's own smooth scroll, asked
+    // twice within a quarter of a second, jumps.
+    fun raiseTo(y: Int) {
+        val to = min(y, getChildAt(0).height - height)
+        raising?.cancel()
+        if (to <= scrollY) return
+        raising = ObjectAnimator.ofInt(this, "scrollY", to).apply {
+            interpolator = DecelerateInterpolator()
+            start()
+        }
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        raising?.cancel()
+        stopped = event.eventTime - movedAt > StoppedMillis
+        if (event.actionMasked != MotionEvent.ACTION_UP) movedAt = event.eventTime
+        return super.dispatchTouchEvent(event)
+    }
+
+    override fun fling(velocityY: Int) {
+        if (!stopped) super.fling(velocityY)
+    }
+}
+
+// Children side by side, each centred in the height. Those of no width share what the others
+// leave, to the pixel; with none, the run is centred as a whole. An odd pixel goes after
+// rather than before: the platform's own layouts round the other way, which would move text
+// by a pixel.
+internal open class Flow(context: Context) : ViewGroup(context) {
+    // `before` is the space to its left.
+    class Cell(width: Int = WRAP_CONTENT, height: Int = WRAP_CONTENT, val before: Int = 0) : LayoutParams(width, height)
 
     override fun generateDefaultLayoutParams(): LayoutParams = Cell()
 
-    override fun checkLayoutParams(params: LayoutParams?): Boolean = params is Cell
+    private fun before(child: View): Int = (child.layoutParams as Cell).before
 
-    private fun spec(size: Int, available: Int, bounded: Boolean): Int = when {
-        size >= 0 -> MeasureSpec.makeMeasureSpec(size, MeasureSpec.EXACTLY)
-        !bounded -> MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
-        size == LayoutParams.MATCH_PARENT -> MeasureSpec.makeMeasureSpec(max(available, 0), MeasureSpec.EXACTLY)
-        else -> MeasureSpec.makeMeasureSpec(max(available, 0), MeasureSpec.AT_MOST)
+    // Answers the height the child takes.
+    private fun measure(child: View, widthSpec: Int, heightSpec: Int): Int {
+        child.measure(widthSpec, getChildMeasureSpec(heightSpec, paddingTop + paddingBottom, child.layoutParams.height))
+        return child.measuredHeight
     }
 
     override fun onMeasure(widthSpec: Int, heightSpec: Int) {
-        val mainSpec = if (vertical) heightSpec else widthSpec
-        val crossSpec = if (vertical) widthSpec else heightSpec
-        val mainPadding = if (vertical) paddingTop + paddingBottom else paddingLeft + paddingRight
-        val crossPadding = if (vertical) paddingLeft + paddingRight else paddingTop + paddingBottom
-        val mainBounded = MeasureSpec.getMode(mainSpec) != MeasureSpec.UNSPECIFIED
-        val crossBounded = MeasureSpec.getMode(crossSpec) != MeasureSpec.UNSPECIFIED
-        val mainMax = MeasureSpec.getSize(mainSpec) - mainPadding
-        val crossMax = MeasureSpec.getSize(crossSpec) - crossPadding
-        var fixed = 0
-        var cross = 0
-        var totalWeight = 0f
-
-        // Measures the child along the main axis as told, and answers what it takes across.
-        fun measure(child: View, cell: Cell, main: Int): Int {
-            val crossMargins = if (vertical) cell.leftMargin + cell.rightMargin else cell.topMargin + cell.bottomMargin
-            val crossSize = spec(if (vertical) cell.width else cell.height, crossMax - crossMargins, crossBounded)
-            if (vertical) child.measure(crossSize, main) else child.measure(main, crossSize)
-            return (if (vertical) child.measuredWidth else child.measuredHeight) + crossMargins
-        }
+        var used = paddingLeft + paddingRight
+        var tallest = 0
+        var sharing = 0
         for (index in 0 until childCount) {
             val child = getChildAt(index)
-            if (child.visibility == GONE) continue
-            val cell = child.layoutParams as Cell
-            val margins = if (vertical) cell.topMargin + cell.bottomMargin else cell.leftMargin + cell.rightMargin
-            fixed += margins
-            if (cell.weight > 0f && mainBounded) {
-                totalWeight += cell.weight
-            } else {
-                cross = max(cross, measure(child, cell, spec(if (vertical) cell.height else cell.width, mainMax - fixed, mainBounded)))
-                fixed += if (vertical) child.measuredHeight else child.measuredWidth
+            used += before(child)
+            if (child.layoutParams.width == 0) sharing++ else {
+                tallest = max(tallest, measure(child, getChildMeasureSpec(widthSpec, used, child.layoutParams.width), heightSpec))
+                used += child.measuredWidth
             }
         }
-        if (totalWeight > 0f) {
-            val remaining = max(mainMax - fixed, 0)
-            val unit = remaining / totalWeight
-            var remainder = remaining
-            for (index in 0 until childCount) {
-                val cell = getChildAt(index).layoutParams as Cell
-                if (getChildAt(index).visibility != GONE && cell.weight > 0f) remainder -= Math.round(unit * cell.weight)
-            }
+        if (sharing > 0) {
+            val left = max(MeasureSpec.getSize(widthSpec) - used, 0)
+            val share = Math.round(left / sharing.toFloat())
+            var over = left - share * sharing
             for (index in 0 until childCount) {
                 val child = getChildAt(index)
-                val cell = child.layoutParams as Cell
-                if (child.visibility == GONE || cell.weight <= 0f) continue
-                val size = max(Math.round(unit * cell.weight) + remainder.sign, 0)
-                remainder -= remainder.sign
-                cross = max(cross, measure(child, cell, MeasureSpec.makeMeasureSpec(size, MeasureSpec.EXACTLY)))
+                if (child.layoutParams.width != 0) continue
+                val width = max(share + over.sign, 0)
+                over -= over.sign
+                tallest = max(tallest, measure(child, MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY), heightSpec))
             }
-            fixed = mainMax
+            used = MeasureSpec.getSize(widthSpec)
         }
-        val main = max(fixed + mainPadding, if (vertical) suggestedMinimumHeight else suggestedMinimumWidth)
-        val crossTotal = max(cross + crossPadding, if (vertical) suggestedMinimumWidth else suggestedMinimumHeight)
         setMeasuredDimension(
-            resolveSize(if (vertical) crossTotal else main, widthSpec),
-            resolveSize(if (vertical) main else crossTotal, heightSpec)
+            resolveSize(max(used, suggestedMinimumWidth), widthSpec),
+            resolveSize(max(tallest + paddingTop + paddingBottom, suggestedMinimumHeight), heightSpec)
         )
     }
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
-        val mainSize = (if (vertical) bottom - top - paddingTop - paddingBottom else right - left - paddingLeft - paddingRight)
-        val crossSize = (if (vertical) right - left - paddingLeft - paddingRight else bottom - top - paddingTop - paddingBottom)
-        var position = if (vertical) paddingTop else paddingLeft
-        if (packed) {
-            var content = 0
-            for (index in 0 until childCount) {
-                val child = getChildAt(index)
-                if (child.visibility == GONE) continue
-                val cell = child.layoutParams as Cell
-                content += if (vertical) child.measuredHeight + cell.topMargin + cell.bottomMargin
-                else child.measuredWidth + cell.leftMargin + cell.rightMargin
-            }
-            position += Math.round((mainSize - content) / 2f)
-        }
+        var spare = right - left - paddingLeft - paddingRight
+        for (index in 0 until childCount) spare -= before(getChildAt(index)) + getChildAt(index).measuredWidth
+        var x = paddingLeft + Math.round(max(spare, 0) / 2f)
         for (index in 0 until childCount) {
             val child = getChildAt(index)
-            if (child.visibility == GONE) continue
-            val cell = child.layoutParams as Cell
-            if (vertical) {
-                position += cell.topMargin
-                val x = paddingLeft + cell.leftMargin +
-                    if (centred) Math.round((crossSize - cell.leftMargin - cell.rightMargin - child.measuredWidth) / 2f) else 0
-                child.layout(x, position, x + child.measuredWidth, position + child.measuredHeight)
-                position += child.measuredHeight + cell.bottomMargin
-            } else {
-                position += cell.leftMargin
-                val y = paddingTop + cell.topMargin +
-                    if (centred) Math.round((crossSize - cell.topMargin - cell.bottomMargin - child.measuredHeight) / 2f) else 0
-                child.layout(position, y, position + child.measuredWidth, y + child.measuredHeight)
-                position += child.measuredWidth + cell.rightMargin
-            }
+            x += before(child)
+            val y = paddingTop + Math.round((bottom - top - paddingTop - paddingBottom - child.measuredHeight) / 2f)
+            child.layout(x, y, x + child.measuredWidth, y + child.measuredHeight)
+            x += child.measuredWidth
         }
     }
 }
 
-// Material's button: a pill at least 58 by 40 inside a slot at least 48dp each way, which
-// takes the touches. `pillHeight` (dp) makes the pill that tall; zero leaves it its minimum.
+// Material's button: a pill at least 58dp wide inside a slot at least 48dp tall, which
+// takes the touches. `pillHeight` (dp) makes the pill at least that tall.
 internal class PlannerButton(
     context: Context,
     contentColour: Int,
     horizontalPadding: Float,
-    pillHeight: Float = 0f
-) : ViewGroup(context) {
+    pillHeight: Float = 40f
+) : Flow(context) {
     private val fill = roundedRect(0, context.dp(1000f))
 
-    val pill = Flow(context, centred = true, packed = true).apply {
+    val pill = Flow(context).apply {
         minimumWidth = context.px(58f)
-        minimumHeight = context.px(if (pillHeight > 0f) pillHeight else 40f)
+        minimumHeight = context.px(pillHeight)
         setPadding(context.px(horizontalPadding), context.px(8f), context.px(horizontalPadding), context.px(8f))
         background = fill
         foreground = ripple(contentColour, roundedRect(-1, context.dp(1000f)))
         isDuplicateParentStateEnabled = true
     }
+
+    val label = Label(context, LabelLarge, contentColour, lineBox = true)
 
     var container: Int = 0
         set(value) {
@@ -191,22 +188,9 @@ internal class PlannerButton(
         isClickable = true
         // The pill's ripple shows the focus; the platform's highlight would shade the slot.
         defaultFocusHighlightEnabled = false
+        minimumHeight = context.px(48f)
+        pill.addView(label)
         addView(pill)
-    }
-
-    override fun onMeasure(widthSpec: Int, heightSpec: Int) {
-        pill.measure(
-            MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED),
-            if (MeasureSpec.getMode(heightSpec) == MeasureSpec.EXACTLY) heightSpec else MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
-        )
-        val minimum = context.px(48f)
-        setMeasuredDimension(max(pill.measuredWidth, minimum), resolveSize(max(pill.measuredHeight, minimum), heightSpec))
-    }
-
-    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
-        val x = Math.round((right - left - pill.measuredWidth) / 2f)
-        val y = Math.round((bottom - top - pill.measuredHeight) / 2f)
-        pill.layout(x, y, x + pill.measuredWidth, y + pill.measuredHeight)
     }
 
     override fun getAccessibilityClassName(): CharSequence = "android.widget.Button"

@@ -223,7 +223,7 @@ class PlannerRenderingTest : PlannerTestHost() {
             model.createBlock("Glass regression")
         }
         awaitTile("Glass regression")
-        main { model.resizeBlock(tile("Glass regression").block.id, 1440) }
+        main { model.resizeBlock(tile("Glass regression").block, 1440) }
         scrollTo(main { screen.context.px(500f) })
         fun assertGlass() {
             InstrumentationRegistry.getInstrumentation().waitForIdleSync()

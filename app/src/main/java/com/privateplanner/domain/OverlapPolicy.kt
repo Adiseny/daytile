@@ -114,12 +114,9 @@ class OverlapPolicy private constructor(
 
 // Whether some of a day's blocks can move together by the same number of minutes: none
 // of them leaves the day, and each has room where it lands with the others moved too. All
-// of them go or none does.
+// of them go or none does. The ids are in order.
 fun canShift(blocks: List<PlannerBlock>, ids: LongArray, deltaMinutes: Int): Boolean {
     if (ids.isEmpty() || blocks.isEmpty()) return true
-    // Selection order has no meaning. Sort only an unsorted caller's IDs; the timeline
-    // already keeps them sorted, so a gesture needs no copied selection or boxed keys.
-    val selected = ids.sortedIds()
     var minutesPerSlot = TimeSnapper.SnapMinutes
     if (blocks.size > OverlapPolicy.MaxSavedOverlap) for (block in blocks) {
         if (!OverlapPolicy.isSnappedValidBlock(block)) {
@@ -131,7 +128,7 @@ fun canShift(blocks: List<PlannerBlock>, ids: LongArray, deltaMinutes: Int): Boo
     // in the high word. Small days cannot exceed the limit and need no scratch array.
     val counts = if (blocks.size > OverlapPolicy.MaxSavedOverlap) LongArray(TimeSnapper.MinutesPerDay / minutesPerSlot + 1) else null
     for (block in blocks) {
-        val held = Arrays.binarySearch(selected, block.id) >= 0
+        val held = Arrays.binarySearch(ids, block.id) >= 0
         var start = block.startMinutes
         var end = block.endMinutes
         if (held) {
@@ -155,11 +152,4 @@ fun canShift(blocks: List<PlannerBlock>, ids: LongArray, deltaMinutes: Int): Boo
         if (active >= 0x100000000L && active.toInt() > OverlapPolicy.MaxSavedOverlap) return false
     }
     return true
-}
-
-internal fun LongArray.sortedIds(): LongArray {
-    for (index in 1 until size) if (this[index - 1] > this[index]) {
-        return copyOf().also { Arrays.sort(it) }
-    }
-    return this
 }

@@ -7,10 +7,8 @@ import android.os.Build
 import android.os.Bundle
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
-import com.privateplanner.domain.TimeSnapper
 import com.privateplanner.ui.PlannerScreen
 import com.privateplanner.ui.PlannerViewModel
-import com.privateplanner.ui.displayedPaletteForMinute
 
 class MainActivity : Activity() {
     private var screen: PlannerScreen? = null
@@ -88,7 +86,7 @@ class MainActivity : Activity() {
         super.onStop()
         screen?.stop()
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
-        val light = displayedPaletteForMinute(TimeSnapper.minuteOfDay(TimeSnapper.localNowMillis())).LightBackground
+        val light = screen?.palette?.LightBackground ?: return
         val app = application as PlannerApp
         if (app.splashLight == light) return
         app.splashLight = light

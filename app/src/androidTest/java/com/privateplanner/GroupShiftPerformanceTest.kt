@@ -2,10 +2,10 @@ package com.privateplanner
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import com.privateplanner.data.PlannerBlockDao
 import com.privateplanner.data.PlannerDatabase
 import com.privateplanner.data.PlannerRepository
 import com.privateplanner.data.PlannerWriteResult
+import com.privateplanner.ui.inTransaction
 import com.privateplanner.domain.OverlapPolicy
 import com.privateplanner.domain.PlannerBlock
 import com.privateplanner.domain.canShift
@@ -18,7 +18,7 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class GroupShiftPerformanceTest {
-    @Test fun measureCrowdedGroupSavesAgainstThePreviousDayScan() {
+    @Test fun measureCrowdedGroupSaves() {
         measureGroupSaves(null)
     }
 
@@ -34,37 +34,28 @@ class GroupShiftPerformanceTest {
             PlannerBlock(id = (start * 7 + column).toLong(), date = date,
                 title = "Task $start/$column", startMinutes = start, durationMinutes = 15)
         } }
-        // The original group save addressed each selected task by day and ID alone.
-        val previous = PlannerRepository(object : PlannerBlockDao by database {
-            override fun moveBlock(block: PlannerBlock, toEpochDay: Long, startMinutes: Int, durationMinutes: Int): Int {
-                assertEquals(block.date.toEpochDay(), toEpochDay)
-                return database.updateTime(toEpochDay, block.id, startMinutes, durationMinutes)
-            }
-        })
-        val current = PlannerRepository(database)
+        val repository = PlannerRepository(database)
         val ids = blocks.map { it.id }.toLongArray()
-        fun move(repository: PlannerRepository, delta: Int) {
+        fun move(delta: Int) {
             assertEquals(PlannerWriteResult.Success, repository.shiftBlocks(date, ids, delta))
         }
-        fun sample(repository: PlannerRepository): Long {
+        fun sample(): Long {
             val start = System.nanoTime()
-            repeat(5) { move(repository, 5); move(repository, -5) }
+            repeat(5) { move(5); move(-5) }
             return (System.nanoTime() - start) / 10
         }
         try {
-            database.withTransaction { blocks.forEach { database.insertBlock(it) } }
-            repeat(5) { sample(previous); sample(current) }
-            val before = ArrayList<Long>()
-            val after = ArrayList<Long>()
-            repeat(7) {
-                if (it % 2 == 0) { before += sample(previous); after += sample(current) }
-                else { after += sample(current); before += sample(previous) }
-                assertEquals("Every stored field must survive both save paths", blocks, database.getBlocksForDate(date.toEpochDay()))
+            database.inTransaction { blocks.forEach { database.insertBlock(it) } }
+            repeat(5) { sample() }
+            val times = List(7) {
+                sample().also {
+                    assertEquals("Every stored field must survive a save", blocks, database.getBlocksForDate(date.toEpochDay()))
+                }
             }
             val storage = if (name == null) "in-memory" else "file-backed"
             File(context.cacheDir, if (name == null) "group-save-performance.txt" else "group-save-disk-performance.txt").writeText(
                 "504 selected tasks, ns per complete repository save, $storage Android SQLite\n" +
-                    "previous=$before\ncurrent=$after\nmedian previous=${before.sorted()[3]} current=${after.sorted()[3]}\n"
+                    "$times\nmedian ${times.sorted()[3]}\n"
             )
         } finally {
             database.close()

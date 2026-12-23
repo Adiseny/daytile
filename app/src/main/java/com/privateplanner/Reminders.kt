@@ -15,7 +15,8 @@ import android.media.AudioAttributes
 import android.net.Uri
 import android.os.Build
 import com.privateplanner.data.PlannerBlockDao
-import com.privateplanner.domain.BlockLayouts
+import com.privateplanner.data.getBlock
+import com.privateplanner.domain.BlockLayout
 import com.privateplanner.domain.OverlapLayoutCalculator
 import com.privateplanner.domain.PlannerBlock
 import com.privateplanner.domain.TimeFormatter
@@ -140,31 +141,27 @@ class Reminders(private val context: Context, private val blocks: PlannerBlockDa
         // Most writes (a rename, an edit on another day) leave the next moment alone,
         // and with reminders off there is never anything to arm. Both land here, and
         // neither reaches a system service.
-        if (event == armedFor && at == armedAt) {
-            settledOff = !on
-            return
-        }
-        val alarms = context.getSystemService(AlarmManager::class.java)
-        if (event == NoAlarm) {
-            // Nothing to arm, so only touch the pending intent if one already exists.
-            alarmIntent(0L, PendingIntent.FLAG_NO_CREATE)?.let {
-                alarms.cancel(it)
-                it.cancel()
+        if (event != armedFor || at != armedAt) {
+            val alarms = context.getSystemService(AlarmManager::class.java)
+            if (event == NoAlarm) {
+                // Nothing to arm, so only touch the pending intent if one already exists.
+                alarmIntent(0L, PendingIntent.FLAG_NO_CREATE)?.let {
+                    alarms.cancel(it)
+                    it.cancel()
+                }
+            } else {
+                val alarm = alarmIntent(event, PendingIntent.FLAG_UPDATE_CURRENT)!!
+                try {
+                    alarms.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, alarm)
+                } catch (_: SecurityException) {
+                    // Exact alarms revoked in system settings: still deliver, just not to the minute.
+                    alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, alarm)
+                }
             }
-            armedFor = NoAlarm
-            armedAt = 0L
-            settledOff = !on
-            return
+            armedFor = event
+            armedAt = at
         }
-        val alarm = alarmIntent(event, PendingIntent.FLAG_UPDATE_CURRENT)!!
-        try {
-            alarms.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, alarm)
-        } catch (_: SecurityException) {
-            // Exact alarms revoked in system settings: still deliver, just not to the minute.
-            alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, alarm)
-        }
-        armedFor = event
-        armedAt = at
+        settledOff = !on
     }
 
     // The first block after `after` owns the nearest moment: its warning if that has
@@ -180,6 +177,9 @@ class Reminders(private val context: Context, private val blocks: PlannerBlockDa
     // The first block starting strictly after `minute`, as an epoch minute.
     private fun startAfter(minute: Long): Long? = blocks.getNextStart(dayOf(minute + 1), minuteOf(minute + 1))
 
+    private fun startingAt(minute: Long): List<PlannerBlock> =
+        blocks.getBlocksForDate(dayOf(minute)).filter { it.startMinutes == minuteOf(minute) }
+
     // What is showing is made to equal what should be showing: every block inside one of
     // its two windows, and nothing else. The countdown notification is posted under the
     // block's negated id so that both can stand at once and each is cancelled on its own
@@ -189,9 +189,8 @@ class Reminders(private val context: Context, private val blocks: PlannerBlockDa
         val manager = context.getSystemService(NotificationManager::class.java)
         val due = LinkedHashMap<Int, PlannerBlock>(4)
         if (on && firedMinute >= 0) {
-            blocks.getBlocksStartingAt(dayOf(firedMinute), minuteOf(firedMinute)).forEach { due[it.id.toInt()] = it }
-            val warned = firedMinute + LeadMinutes
-            blocks.getBlocksStartingAt(dayOf(warned), minuteOf(warned)).forEach { due[-it.id.toInt()] = it }
+            startingAt(firedMinute).forEach { due[it.id.toInt()] = it }
+            startingAt(firedMinute + LeadMinutes).forEach { due[-it.id.toInt()] = it }
         }
         val today = dayOf(nowMinute)
         val active = manager.activeNotifications
@@ -228,9 +227,6 @@ class Reminders(private val context: Context, private val blocks: PlannerBlockDa
             channelsReady = true
         }
         val postedAt = System.currentTimeMillis()
-        // A tile's shade follows its column among overlapping blocks, so the accent comes
-        // from the same layout the timeline draws.
-        val layouts = HashMap<LocalDate, BlockLayouts>(2)
         due.forEach { (id, block) ->
             val upcoming = id < 0
             val until = millisAt(
@@ -239,9 +235,10 @@ class Reminders(private val context: Context, private val blocks: PlannerBlockDa
             )
             val remaining = until - postedAt
             if (remaining <= 0) return@forEach
-            val column = layouts.getOrPut(block.date) {
-                OverlapLayoutCalculator.calculate(blocks.getBlocksForDate(block.date.toEpochDay()))
-            }[block.id]?.columnIndex ?: 0
+            // A tile's shade follows its column among overlapping blocks, so the accent comes
+            // from the same layout the timeline draws.
+            val among = blocks.getBlocksForDate(block.date.toEpochDay())
+            val column = BlockLayout(OverlapLayoutCalculator.calculate(among)[among.indexOfFirst { it.id == block.id }]).columnIndex
             // The first line says what the countdown beside it runs to, in words that stay
             // true for as long as the reminder stands; the second is the block's name, with
             // the line to itself.
@@ -306,14 +303,12 @@ class Reminders(private val context: Context, private val blocks: PlannerBlockDa
             )
         }
 
-    private fun alarmIntent(minute: Long, flags: Int): PendingIntent? {
-        return PendingIntent.getBroadcast(
-            context,
-            0,
-            Intent(context, ReminderReceiver::class.java).putExtra(ExtraEpochMinute, minute),
-            flags or PendingIntent.FLAG_IMMUTABLE
-        )
-    }
+    private fun alarmIntent(minute: Long, flags: Int): PendingIntent? = PendingIntent.getBroadcast(
+        context,
+        0,
+        Intent(context, ReminderReceiver::class.java).putExtra(ExtraEpochMinute, minute),
+        flags or PendingIntent.FLAG_IMMUTABLE
+    )
 }
 
 // The armed alarm, plus every event that can invalidate it: a reboot or an app

@@ -3,8 +3,9 @@ package com.privateplanner.data
 import com.privateplanner.domain.MaxTitleLength
 import com.privateplanner.domain.PlannerBlock
 import com.privateplanner.domain.TimeSnapper
+import com.privateplanner.domain.TodoDay
 import java.time.LocalDate
-import java.util.function.Supplier
+import java.util.function.IntSupplier
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -421,51 +422,28 @@ class PlannerRepositoryTest {
     }
 
     @Test
-    fun updateTimeQueriesOnlyPotentialOverlaps() {
-        val date = "2026-05-29"
+    fun aDayFullAtAnotherHourLeavesRoomElsewhere() {
+        val date = LocalDate.of(2026, 5, 29)
         val dao = FakePlannerBlockDao(
-            listOf(
-                entity(1, date, "Early", 7 * 60, 30),
-                entity(2, date, "Overlap", 9 * 60 + 15, 30),
-                entity(3, date, "Late", 12 * 60, 30),
-                entity(4, date, "Move me", 10 * 60, 30)
-            )
+            (1L..7L).map { id -> entity(id, date.toString(), "Busy $id", 12 * 60, 60) } + entity(20, date.toString(), "Move me", 10 * 60, 30)
         )
         val repository = PlannerRepository(dao)
 
-        repository.updateTime(
-            date = LocalDate.of(2026, 5, 29),
-            id = 4,
-            startMinutes = 9 * 60,
-            durationMinutes = 60
-        )
-
-        val query = dao.overlapQueries.single()
-        assertEquals(9 * 60, query.startMinutes)
-        assertEquals(10 * 60, query.endMinutes)
-        assertEquals(4, query.excludedBlockId)
-        assertEquals(listOf(2L), query.returnedIds)
+        assertEquals(PlannerWriteResult.Success, repository.updateTime(date, 20, 9 * 60, 180))
+        assertEquals(PlannerWriteResult.RejectedOverlap, repository.updateTime(date, 20, 9 * 60, 185))
+        assertEquals(180, dao.getBlock(date.toEpochDay(), 20)!!.durationMinutes)
+        assertEquals(PlannerWriteResult.Success, repository.createBlock(date, 11 * 60 + 30, "Fits in between"))
+        assertEquals(30, dao.inserted.single().durationMinutes)
     }
 
     @Test
-    fun updateTimeReturnsMissingBlockWhenNoRowIsUpdated() {
-        val dao = FakePlannerBlockDao(
-            listOf(entity(1, "2026-05-29", "Move me", 9 * 60, 60))
-        )
-        dao.nextUpdateTimeRowCount = 0
-        val repository = PlannerRepository(dao)
+    fun updateTimeReturnsMissingBlockWhenItHasGone() {
+        val dao = FakePlannerBlockDao(listOf(entity(1, "2026-05-29", "Stays", 9 * 60, 60)))
 
-        val result = repository.updateTime(
-            date = LocalDate.of(2026, 5, 29),
-            id = 1,
-            startMinutes = 10 * 60,
-            durationMinutes = 60
-        )
+        val result = PlannerRepository(dao).updateTime(LocalDate.of(2026, 5, 29), 2, 10 * 60, 60)
 
         assertEquals(PlannerWriteResult.MissingBlock, result)
-        val block = dao.getBlock(LocalDate.of(2026, 5, 29).toEpochDay(), 1)!!
-        assertEquals(9 * 60, block.startMinutes)
-        assertEquals(60, block.durationMinutes)
+        assertEquals(entity(1, "2026-05-29", "Stays", 9 * 60, 60), dao.getBlocksForDate(LocalDate.of(2026, 5, 29).toEpochDay()).single())
     }
 
     @Test
@@ -545,49 +523,58 @@ class PlannerRepositoryTest {
         assertEquals("Existing", dao.getBlock(date.toEpochDay(), 1)!!.title)
     }
 
+    @Test
+    fun aTodoIsPlannedAsIfItsTitleHadBeenTypedAndIsTheSameBlockMoved() {
+        val date = LocalDate.of(2026, 5, 29)
+        val dao = FakePlannerBlockDao(listOf(entity(1, "2026-05-27", "Focus", 540, 35), entity(2, "2026-05-29", "Next", 620, 60)))
+        val repository = PlannerRepository(dao)
+        assertEquals(PlannerWriteResult.Success, repository.createTodo("  focus "))
+        assertEquals(PlannerWriteResult.Success, repository.createTodo("New"))
+        assertEquals(PlannerWriteResult.InvalidInput, repository.createTodo("x".repeat(MaxTitleLength + 1)))
+        assertEquals(PlannerWriteResult.InvalidInput, repository.createTodo("  "))
+        val (focus, new) = repository.getBlocksForDate(TodoDay)
+        assertEquals("focus", focus.title)
+
+        assertEquals(PlannerWriteResult.Success, repository.createBlock(date, 540, focus.title, focus))
+        assertEquals(focus.copy(date = date, startMinutes = 540, durationMinutes = 35), repository.getBlocksForDate(date).first())
+        // Never as long as a to-do, which has no length, and cut short by what follows.
+        assertEquals(PlannerWriteResult.Success, repository.createBlock(date, 600, new.title, new))
+        assertEquals(20, repository.getBlocksForDate(date)[1].durationMinutes)
+        assertTrue(repository.getBlocksForDate(TodoDay).isEmpty())
+        // One already gone is not added again.
+        assertEquals(PlannerWriteResult.MissingBlock, repository.createBlock(date, 700, new.title, new))
+        assertEquals(3, repository.getBlocksForDate(date).size)
+    }
+
+    @Test
+    fun aTodoGoesBackOnTheListFromTheDayAndFromDeletion() {
+        val date = LocalDate.of(2026, 5, 29)
+        val repository = PlannerRepository(FakePlannerBlockDao(emptyList()))
+        repository.createTodo("A")
+        repository.createTodo("B")
+        val list = repository.getBlocksForDate(TodoDay)
+        repository.createBlock(date, 540, "A", list[0])
+        assertEquals(PlannerWriteResult.Success, repository.moveBlock(date, list[0]))
+        assertEquals(list, repository.getBlocksForDate(TodoDay))
+        assertTrue(repository.getBlocksForDate(date).isEmpty())
+        assertEquals(PlannerWriteResult.MissingBlock, repository.moveBlock(date, list[0]))
+
+        assertEquals(PlannerWriteResult.Success, repository.deleteBlock(TodoDay, list[0].id))
+        assertEquals(PlannerWriteResult.Success, repository.restoreBlock(list[0]))
+        assertEquals(PlannerWriteResult.MissingBlock, repository.restoreBlock(list[0]))
+        assertEquals(list, repository.getBlocksForDate(TodoDay))
+    }
+
     private class FakePlannerBlockDao(
         initialBlocks: List<PlannerBlock>
     ) : PlannerBlockDao {
-        override fun <R> withTransaction(block: Supplier<R>): R = block.get()
+        override fun withTransaction(block: IntSupplier): Int = block.asInt
 
         private val blocks = initialBlocks.toMutableList()
         private var lastId = initialBlocks.maxOfOrNull { it.id } ?: 0L
         val inserted = mutableListOf<PlannerBlock>()
-        val overlapQueries = mutableListOf<OverlapQuery>()
-        var nextUpdateTimeRowCount: Int? = null
-
         override fun getBlocksForDate(dateEpochDay: Long): List<PlannerBlock> {
             return getSortedBlocksForDate(dateEpochDay)
-        }
-
-        override fun getPotentiallyOverlappingBlocks(
-            dateEpochDay: Long,
-            startMinutes: Int,
-            endMinutes: Int,
-            excludedBlockId: Long
-        ): List<PlannerBlock> {
-            val result = blocks
-                .filter { block ->
-                    block.date.toEpochDay() == dateEpochDay &&
-                        block.id != excludedBlockId &&
-                        block.startMinutes < endMinutes &&
-                        block.startMinutes + block.durationMinutes > startMinutes
-                }
-                .sortedBy { it.startMinutes }
-            overlapQueries += OverlapQuery(
-                startMinutes = startMinutes,
-                endMinutes = endMinutes,
-                excludedBlockId = excludedBlockId,
-                returnedIds = result.map { it.id }
-            )
-            return result
-        }
-
-        override fun getNextStartMinutes(dateEpochDay: Long, startMinutes: Int): Int? {
-            return blocks
-                .asSequence()
-                .filter { block -> block.date.toEpochDay() == dateEpochDay && block.startMinutes > startMinutes }
-                .minOfOrNull { block -> block.startMinutes }
         }
 
         override fun getLatestPreviousDurationForTitle(
@@ -597,7 +584,7 @@ class PlannerRepositoryTest {
         ): Int? {
             return blocks
                 .asSequence()
-                .filter { block -> block.title.equals(title, ignoreCase = true) }
+                .filter { block -> block.title.equals(title, ignoreCase = true) && block.durationMinutes > 0 }
                 .filter { block ->
                     block.date.toEpochDay() < dateEpochDay ||
                         (block.date.toEpochDay() == dateEpochDay && block.startMinutes < startMinutes)
@@ -616,10 +603,6 @@ class PlannerRepositoryTest {
                     (it.date.toEpochDay() == dateEpochDay && it.startMinutes >= startMinutes)
             }.minOfOrNull { it.date.toEpochDay() * TimeSnapper.MinutesPerDay + it.startMinutes }
 
-        override fun getBlocksStartingAt(dateEpochDay: Long, startMinutes: Int) =
-            blocks.filter { it.date.toEpochDay() == dateEpochDay && it.startMinutes == startMinutes }
-                .sortedBy { it.id }
-
         override fun insertBlock(block: PlannerBlock) {
             val stored = if (block.id == 0L) block.copy(id = ++lastId) else block
             blocks += stored
@@ -637,29 +620,6 @@ class PlannerRepositoryTest {
                         title = title,
                         startMinutes = existing.startMinutes,
                         durationMinutes = existing.durationMinutes
-                    )
-                } else {
-                    existing
-                }
-            }
-            return updated
-        }
-
-        override fun updateTime(dateEpochDay: Long, id: Long, startMinutes: Int, durationMinutes: Int): Int {
-            nextUpdateTimeRowCount?.let { result ->
-                nextUpdateTimeRowCount = null
-                return result
-            }
-            var updated = 0
-            blocks.replaceAll { existing ->
-                if (existing.date.toEpochDay() == dateEpochDay && existing.id == id) {
-                    updated = 1
-                    PlannerBlock(
-                        id = existing.id,
-                        date = existing.date,
-                        title = existing.title,
-                        startMinutes = startMinutes,
-                        durationMinutes = durationMinutes
                     )
                 } else {
                     existing
@@ -687,10 +647,6 @@ class PlannerRepositoryTest {
             return before - blocks.size
         }
 
-        override fun getBlock(dateEpochDay: Long, id: Long): PlannerBlock? {
-            return blocks.firstOrNull { it.date.toEpochDay() == dateEpochDay && it.id == id }
-        }
-
         private fun getSortedBlocksForDate(dateEpochDay: Long): List<PlannerBlock> {
             return blocks
                 .filter { it.date.toEpochDay() == dateEpochDay }
@@ -698,13 +654,14 @@ class PlannerRepositoryTest {
         }
     }
 
-    private data class OverlapQuery(
-        val startMinutes: Int,
-        val endMinutes: Int,
-        val excludedBlockId: Long,
-        val returnedIds: List<Long>
-    )
 }
+
+// A move or a resize within a day, and a move to another keeping the length, as the planner asks for them.
+private fun PlannerRepository.updateTime(date: LocalDate, id: Long, startMinutes: Int, durationMinutes: Int): Int =
+    moveBlock(date, PlannerBlock(id, date, "Not saved", startMinutes, durationMinutes))
+
+private fun PlannerRepository.moveToDay(date: LocalDate, id: Long, toDate: LocalDate, startMinutes: Int): Int =
+    moveBlock(date, PlannerBlock(id, toDate, "Not saved", startMinutes, getBlocksForDate(date).firstOrNull { it.id == id }?.durationMinutes ?: 60))
 
 private fun entity(
     id: Long,

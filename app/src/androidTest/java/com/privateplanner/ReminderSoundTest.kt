@@ -14,10 +14,10 @@ import java.security.MessageDigest
 class ReminderSoundTest {
     @Test fun compressedChimesDecodeToTheOriginalAudioOnAndroid() {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        // SHA-256 of the original mono, 22,050 Hz, signed 16-bit little-endian samples.
+        // SHA-256 of the original mono, 11,025 Hz, signed 16-bit little-endian samples.
         for ((resource, expected) in listOf(
-            R.raw.reminder_start to "cdc4b63951ea2e2c02e920e86be967d1f9889b2b186baee52d2b7dbb508bbf4f",
-            R.raw.reminder_upcoming to "6d4e82508748631383b040279c78d58c6a58475b337505442d6d92a2a6e2c814"
+            R.raw.reminder_start to "b33bc8f285eb1e45275d9a0229c3f24d65d87baa60dba55e6cdd43b01b6cd5ca",
+            R.raw.reminder_upcoming to "7f60a8609e3014a1e0462480e21d917c2c620acf998636fad469a1a68b264d5b"
         )) {
             val extractor = MediaExtractor()
             try {
@@ -59,7 +59,7 @@ class ReminderSoundTest {
                             if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
                         }
                     }
-                    assertEquals(22_050, codec.outputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE))
+                    assertEquals(11_025, codec.outputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE))
                     assertEquals(1, codec.outputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT))
                     assertEquals(expected, digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) })
                 } finally {

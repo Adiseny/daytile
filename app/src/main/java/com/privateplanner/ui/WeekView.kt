@@ -2,7 +2,7 @@ package com.privateplanner.ui
 
 import android.content.Context
 import android.graphics.Canvas
-import android.graphics.Paint
+import android.graphics.Rect
 import android.os.Bundle
 import android.text.TextPaint
 import android.view.HapticFeedbackConstants
@@ -12,35 +12,23 @@ import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction
 import com.privateplanner.domain.BlockLayout
-import com.privateplanner.domain.MovePlacement
-import com.privateplanner.domain.OverlapPolicy
 import com.privateplanner.domain.PlannerBlock
 import com.privateplanner.domain.TimeSnapper
 import com.privateplanner.domain.blockBackgroundArgb
 import java.time.LocalDate
-import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
-import java.util.Locale
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
 
 // What the week and its blocks need from the screen around them. A day is named by its
 // place in the week on show, Monday 0.
-internal interface WeekHost : EdgeScrollHost {
-    val palette: PlannerPalette
+internal interface WeekHost : TileHost {
     val weekScrollPx: Int
-    fun haptic(constant: Int)
     fun dayName(day: Int): String
-    fun overlapPolicy(day: Int, blockId: Long): OverlapPolicy
     fun onDayOpen(day: Int)
     fun onShowDay()
     fun onEmptyTimeTap(day: Int, minutes: Int)
-    fun onBlockTap(block: PlannerBlock)
-    fun onBlockRename(block: PlannerBlock)
-    fun onBlockDelete(block: PlannerBlock)
-    fun onBlockMove(block: PlannerBlock, day: Int, startMinutes: Int): Boolean
-    fun onBlockResize(block: PlannerBlock, durationMinutes: Int): Boolean
 }
 
 // The colour of the band a minute of the day lies in: the colour a block starting then
@@ -78,20 +66,16 @@ internal class WeekColumns(private val density: Float, private val labelWidth: I
 // the day does; scrolling draws nothing again. A week is a page of its own: its bands,
 // its blocks and the current time's line move as one thing when the week changes, with
 // the next week's page beside it, and only the margin of hours stays where it is.
-internal class WeekView(context: Context, private val host: WeekHost) : ViewGroup(context) {
+internal class WeekView(context: Context, private val host: WeekHost) : PagePair<WeekView.Page>(context) {
     private val density = resources.displayMetrics.density
     private val labels = Hours(gridPaint(11f, 600), WeekBandHours * 60)
     val columns = WeekColumns(density, labels.widest)
+    override val margin: Int get() = columns.gutter - columns.gap
     // The titles' text, lighter on a short tile.
     private val titles = arrayOf(gridPaint(10f, 500), gridPaint(10f, 600))
     private val bands = IntArray(24 / WeekBandHours)
     private var bandPaper = 0
-    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG)
-    private var page = Page(context)
-    private var other = Page(context)
-    private var paired = false
-    private var first = Int.MIN_VALUE
-    private var last = Int.MIN_VALUE
+    private val clip = Rect(0, 0, Unbounded, Unbounded)
 
     // Where the day begins beneath the heading and how tall an hour is, both given by the
     // screen: from the first hour to midnight fills what the heading leaves, where an
@@ -124,10 +108,9 @@ internal class WeekView(context: Context, private val host: WeekHost) : ViewGrou
         setWillNotDraw(false)
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
         contentDescription = "Week timeline"
-        other.visibility = GONE
-        addView(page)
-        addView(other)
     }
+
+    override fun create() = Page(context)
 
     fun setFrame(top: Int, bottom: Int, viewport: Int) {
         val hour = max(WeekMinHourHeight * density, (viewport - top - bottom - 3f * density) / (24 - WeekFirstHour))
@@ -155,98 +138,37 @@ internal class WeekView(context: Context, private val host: WeekHost) : ViewGrou
         other.repaint()
     }
 
-    // One day of the week on show. A day whose list is the one already shown costs nothing.
-    fun setDay(day: Int, blocks: List<PlannerBlock>) {
-        setDay(day, blocks, page)
-    }
+    // One day of the week on show.
+    fun setDay(day: Int, blocks: List<PlannerBlock>) = page.setDay(day, blocks)
 
-    private fun setDay(day: Int, blocks: List<PlannerBlock>, into: Page) {
-        val tiles = into.tiles[day]
-        if (tiles.blocks === blocks) return
-        if (blocks.size <= 64) into.sync(tiles, blocks, 0, TimeSnapper.MinutesPerDay)
-        else {
-            val start = windowStart(host.weekScrollPx, hourPx)
-            into.sync(tiles, blocks, start, end(start))
-        }
-    }
-
-    // WeekScroll clips off the entire heading. The first visible task is at
-    // scrollY + topPx, with topPx also being the grid's midnight.
-    private fun end(start: Int): Int {
-        val viewport = host.visibleBottomPx.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
-        return start + ceil(max(viewport - topPx, 0) / hourPx * 60).toInt() + 90
-    }
-
+    // The week is drawn from beneath its dates down and nowhere above: the heading and the
+    // dates stand on the bare paper, at rest and while the week comes and goes. The margin
+    // reaches half a label higher, for the label of the hour it opens at.
     fun scrolled() {
-        val start = windowStart(host.weekScrollPx, hourPx)
-        val end = end(start)
-        if (first == start && last == end) return
-        first = start
-        last = end
-        page.scrollTiles()
-        if (paired) other.scrollTiles()
+        clip.top = host.weekScrollPx + topPx
+        page.clipBounds = clip
+        other.clipBounds = clip
+        clip.top -= Math.round(7f * density)
+        clipBounds = clip
+        page.scrolled()
+        if (paired) other.scrolled()
     }
 
-    // A hold in waiting as well as a move under way.
-    fun cancelGesture() {
-        for (tiles in page.tiles) for (index in 0 until tiles.size()) tiles.valueAt(index).cancelGesture()
-    }
-
-    // --- A second week beside the one on show, while the week changes ------------------
+    fun cancelGesture() = page.cancelGesture()
 
     fun openOther(days: Array<List<PlannerBlock>>, today: Int) {
-        paired = true
-        other.visibility = VISIBLE
+        showOther()
         other.today = today
-        for (day in 0..6) {
-            setDay(day, days[day], other)
-        }
-    }
-
-    // The arriving week is the one on show from here, and the week that was is the one leaving.
-    fun swapPages() {
-        val held = page
-        page = other
-        other = held
-    }
-
-    // Only moves the two pages: nothing is laid out or drawn again.
-    fun slide(selected: Float, leaving: Float) {
-        page.translationX = selected
-        other.translationX = leaving
-    }
-
-    fun closeOther() {
-        other.clear()
-        other.visibility = GONE
-        paired = false
-        slide(0f, 0f)
-    }
-
-    // A week on its way in or out passes behind the hours' margin, not over it.
-    override fun drawChild(canvas: Canvas, child: View, drawingTime: Long): Boolean {
-        if (!paired) return super.drawChild(canvas, child, drawingTime)
-        canvas.save()
-        canvas.clipRect((columns.gutter - columns.gap).toFloat(), 0f, width.toFloat(), height.toFloat())
-        val more = super.drawChild(canvas, child, drawingTime)
-        canvas.restore()
-        return more
+        for (day in 0..6) other.setDay(day, days[day])
     }
 
     override fun onMeasure(widthSpec: Int, heightSpec: Int) {
-        val width = MeasureSpec.getSize(widthSpec)
-        val height = topPx + Math.round(24 * hourPx) + bottomPx + Math.round(3f * density)
-        setMeasuredDimension(width, height)
-        val exactWidth = MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY)
-        val exactHeight = MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY)
-        page.measure(exactWidth, exactHeight)
-        other.measure(exactWidth, exactHeight)
+        setMeasuredDimension(MeasureSpec.getSize(widthSpec), topPx + Math.round(24 * hourPx) + bottomPx + Math.round(3f * density))
     }
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         columns.fit(right - left)
-        page.layout(0, 0, right - left, bottom - top)
-        other.layout(0, 0, right - left, bottom - top)
+        super.onLayout(changed, left, top, right, bottom)
     }
 
     // A tile within its day's column, beside whatever overlaps it, a pixel short of the
@@ -267,14 +189,13 @@ internal class WeekView(context: Context, private val host: WeekHost) : ViewGrou
     // hour between.
     override fun onDraw(canvas: Canvas) {
         val colours = host.palette
-        stroke.style = Paint.Style.STROKE
-        stroke.strokeWidth = GridStrokeWidth * density
-        stroke.color = colours.HourLine
+        TilePaint.strokeWidth = GridStrokeWidth * density
+        TilePaint.color = colours.HourLine
         val labelRight = columns.gutter - 8f * density
         for (hour in 0 until 24) {
             val y = Math.round(topPx + hour * hourPx).toFloat()
             if (hour % WeekBandHours != 0) {
-                canvas.drawLine(labelRight, y, columns.gutter - 3f * density, y, stroke)
+                canvas.drawLine(labelRight, y, columns.gutter - 3f * density, y, TilePaint)
             } else {
                 labels.draw(canvas, hour / WeekBandHours, labelRight, max(y, topPx + labels.halfHeight), colours.TimeText)
             }
@@ -309,9 +230,7 @@ internal class WeekView(context: Context, private val host: WeekHost) : ViewGrou
 
     // One week: its seven columns of bands, its blocks over them and, where today is in
     // it, the current time's line.
-    private inner class Page(context: Context) : TileLayer<WeekTile>(context) {
-        val tiles = Array(7) { TileWindow<WeekTile>(it) }
-
+    inner class Page(context: Context) : TilePage<WeekTile>(context, 7) {
         override fun create(block: PlannerBlock, columns: BlockLayout, day: Int) =
             WeekTile(context, host, this@WeekView, block, columns, day)
 
@@ -319,8 +238,11 @@ internal class WeekView(context: Context, private val host: WeekHost) : ViewGrou
 
         override fun held(id: Long) = active?.block?.id == id
 
-        fun scrollTiles() {
-            for (day in tiles) if (day.blocks.size > 64) sync(day, day.blocks, first, last)
+        // Nothing is drawn behind the heading. The first visible task is at
+        // scrollY + topPx, with topPx also being the grid's midnight.
+        override fun setDay(day: Int, blocks: List<PlannerBlock>) {
+            val viewport = host.visibleBottomPx.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+            show(day, blocks, host.weekScrollPx, max(viewport - topPx, 0), hourPx)
         }
 
         // Today's place in this week, or -1.
@@ -335,25 +257,6 @@ internal class WeekView(context: Context, private val host: WeekHost) : ViewGrou
             setWillNotDraw(false)
         }
 
-        fun repaint() {
-            invalidate()
-            for (day in tiles) for (index in 0 until day.size()) day.valueAt(index).invalidate()
-        }
-
-        fun clear() {
-            removeAllViews()
-            for (day in tiles) day.clear()
-            today = -1
-        }
-
-        override fun onMeasure(widthSpec: Int, heightSpec: Int) {
-            setMeasuredDimension(MeasureSpec.getSize(widthSpec), MeasureSpec.getSize(heightSpec))
-        }
-
-        override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
-            for (day in tiles) for (index in 0 until day.size()) place(day.valueAt(index))
-        }
-
         // The current time's line and the dot it starts from, across today's column and over
         // its blocks, carried ones too.
         override fun dispatchDraw(canvas: Canvas) {
@@ -361,12 +264,7 @@ internal class WeekView(context: Context, private val host: WeekHost) : ViewGrou
             if (today < 0) return
             val x = columns.left(today).toFloat()
             val y = topPx + Math.round(minute / 60f * hourPx).toFloat()
-            stroke.color = host.palette.Delete
-            stroke.style = Paint.Style.STROKE
-            stroke.strokeWidth = 2f * density
-            canvas.drawLine(x, y, x + columns.column, y, stroke)
-            stroke.style = Paint.Style.FILL
-            canvas.drawCircle(x, y, 3.5f * density, stroke)
+            canvas.nowLine(x, y, x + columns.column, 3.5f * density, density, host.palette.Delete)
         }
 
         // A pixel of paper above and below each band keeps one from the next.
@@ -378,20 +276,17 @@ internal class WeekView(context: Context, private val host: WeekHost) : ViewGrou
             }
             val radius = WeekBandRadius * density
             val bandHeight = WeekBandHours * hourPx
-            TilePaint.style = Paint.Style.FILL
             for (day in 0..6) {
                 val left = columns.left(day).toFloat()
                 for (band in bands.indices) {
-                    TilePaint.color = bands[band]
-                    canvas.drawRoundRect(
+                    canvas.box(
                         left, Math.round(topPx + band * bandHeight) + density, left + columns.column,
-                        Math.round(topPx + (band + 1) * bandHeight) - density, radius, radius, TilePaint
+                        Math.round(topPx + (band + 1) * bandHeight) - density, radius, bands[band]
                     )
                 }
             }
         }
     }
-
 }
 
 // One block of the week: its tile, which is all of it there is to touch. A tap opens its
@@ -399,13 +294,14 @@ internal class WeekView(context: Context, private val host: WeekHost) : ViewGrou
 // edge lengthens or shortens it.
 internal class WeekTile(
     context: Context,
-    private val host: WeekHost,
+    override val host: WeekHost,
     private val week: WeekView,
     block: PlannerBlock,
     columns: BlockLayout,
     val day: Int
 ) : BlockTile(context, block, columns) {
     override val spokenDay: String get() = host.dayName(day)
+    override val step: Int get() = WeekSnapMinutes
 
     var title: TextBlock? = null
         private set
@@ -443,30 +339,16 @@ internal class WeekTile(
     override fun onDraw(canvas: Canvas) {
         if (contentStale) layOut()
         val moving = phase == Moving
-        val background = blockBackgroundArgb(block.startMinutes, columns.columnIndex)
-        // The colour and the ink the day gives the same block, to the shade: what its tile
-        // shows over the paper. Here it is painted solid, since a tile may reach into the
-        // next band, whose edge must not show through it, and one being carried must hide
-        // what it passes over.
-        val composite = compositedTileBackground(background, host.palette, moving)
         val ink = tileInkFor(host.palette)
         val w = width.toFloat()
         val h = height.toFloat()
         val radius = min(WeekTileRadius * density, min(w, h) / 2f)
-        TilePaint.style = Paint.Style.FILL
-        TilePaint.color = composite
-        canvas.drawRoundRect(0f, 0f, w, h, radius, radius, TilePaint)
+        fill(canvas, w, h, radius, moving)
         title?.draw(canvas, Math.round(WeekTitleInset * density).toFloat(), titleY.toFloat(), ink)
         if (phase == Resizing) {
             // Mark the lower border, leaving exactly the same room for text while held.
             val handleHeight = min(density, h / 3f)
-            val handleTop = h - handleHeight
-            val handleWidth = min(WeekHandleWidth * density, w / 2f)
-            val handleLeft = (w - handleWidth) / 2f
-            TilePaint.color = withAlpha(ink, ResizeHandleHeldAlpha)
-            canvas.drawRoundRect(
-                handleLeft, handleTop, handleLeft + handleWidth, handleTop + handleHeight, handleHeight / 2f, handleHeight / 2f, TilePaint
-            )
+            handle(canvas, w, h - handleHeight, min(WeekHandleWidth * density, w / 2f), handleHeight, ink)
         }
         border(canvas, w, h, radius, ink, moving)
     }
@@ -508,8 +390,7 @@ internal class WeekTile(
     }
 
     // The tile stands on the day its middle is over and at the quarter hour its drag has
-    // reached, keeping the minutes it began with. Every step ticks unless the spot is
-    // unusable; only a savable one may be dropped on.
+    // reached, keeping the minutes it began with.
     override fun moveTo() {
         val hourPx = week.hourPx
         val steps = Math.round((totalDy + host.weekScrollPx - initialScroll) / hourPx * 60 / WeekSnapMinutes)
@@ -520,16 +401,16 @@ internal class WeekTile(
         translationY = (start - block.startMinutes) / 60f * hourPx
         lastDay = to
         lastSnapped = start
-        val placement = host.overlapPolicy(to, block.id).placement(start, block.durationMinutes)
-        if (placement != MovePlacement.Invalid) host.haptic(HapticFeedbackConstants.TEXT_HANDLE_MOVE)
-        if (placement == MovePlacement.Savable) {
+        if (ticks(dateOn(to), start, block.durationMinutes)) {
             savableDay = to
             lastSavable = start
         }
     }
 
+    private fun dateOn(to: Int): LocalDate = block.date.plusDays((to - day).toLong())
+
     // The edge follows the drag a quarter hour at a time from the length the block began
-    // with, ticking and savable as a move is.
+    // with.
     override fun resizeTo() {
         val steps = Math.round((totalDy + host.weekScrollPx - initialScroll) / week.hourPx * 60 / WeekSnapMinutes)
         val duration = TimeSnapper.clampDuration(block.startMinutes, block.durationMinutes + steps * WeekSnapMinutes)
@@ -537,9 +418,7 @@ internal class WeekTile(
         lastSnapped = duration
         week.place(this)
         descriptionChanged()
-        val placement = host.overlapPolicy(day, block.id).placement(block.startMinutes, duration)
-        if (placement != MovePlacement.Invalid) host.haptic(HapticFeedbackConstants.TEXT_HANDLE_MOVE)
-        if (placement == MovePlacement.Savable) lastSavable = duration
+        if (ticks(block.date, block.startMinutes, duration)) lastSavable = duration
     }
 
     override fun dropped(was: Int, cancelled: Boolean) {
@@ -554,55 +433,8 @@ internal class WeekTile(
             descriptionChanged()
             if (!cancelled && lastSavable != block.durationMinutes) host.onBlockResize(block, lastSavable)
         } else if (!cancelled && (savableDay != day || lastSavable != block.startMinutes)) {
-            host.onBlockMove(block, savableDay, lastSavable)
+            host.onBlockMove(block, dateOn(savableDay), lastSavable)
         }
-    }
-
-    // --- Accessibility --------------------------------------------------------------
-
-    private fun resizeBy(minutes: Int): Boolean {
-        val duration = TimeSnapper.clampDuration(block.startMinutes, block.durationMinutes + minutes)
-        if (duration == block.durationMinutes) return false
-        return host.overlapPolicy(day, block.id).canPlace(block.startMinutes, duration) && host.onBlockResize(block, duration)
-    }
-
-    private fun moveBy(days: Int, minutes: Int): Boolean {
-        val to = day + days
-        val start = TimeSnapper.clampStart(block.startMinutes + minutes, block.durationMinutes)
-        if (to < 0 || to > 6 || (days == 0 && start == block.startMinutes)) return false
-        return host.overlapPolicy(to, block.id).canPlace(start, block.durationMinutes) && host.onBlockMove(block, to, start)
-    }
-
-    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
-        super.onInitializeAccessibilityNodeInfo(info)
-        info.addAction(AccessibilityAction(PreviousDayAction, "Move to the day before"))
-        info.addAction(AccessibilityAction(NextDayAction, "Move to the day after"))
-        info.addAction(AccessibilityAction(EarlierAction, "Move earlier 15 minutes"))
-        info.addAction(AccessibilityAction(LaterAction, "Move later 15 minutes"))
-        info.addAction(AccessibilityAction(ShortenAction, "Shorten 15 minutes"))
-        info.addAction(AccessibilityAction(LengthenAction, "Lengthen 15 minutes"))
-    }
-
-    override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean = when (action) {
-        AccessibilityNodeInfo.ACTION_CLICK -> {
-            host.onBlockTap(block)
-            true
-        }
-        RenameAction -> {
-            host.onBlockRename(block)
-            true
-        }
-        DeleteAction -> {
-            host.onBlockDelete(block)
-            true
-        }
-        PreviousDayAction -> moveBy(-1, 0)
-        NextDayAction -> moveBy(1, 0)
-        EarlierAction -> moveBy(0, -WeekSnapMinutes)
-        LaterAction -> moveBy(0, WeekSnapMinutes)
-        ShortenAction -> resizeBy(-WeekSnapMinutes)
-        LengthenAction -> resizeBy(WeekSnapMinutes)
-        else -> super.performAccessibilityAction(action, arguments)
     }
 }
 
@@ -610,16 +442,14 @@ internal class WeekTile(
 // column, on the bare paper: the week is not drawn behind them. A tap opens the day. Like the
 // week's page, a week's dates are a row of their own that travels with it when the week
 // changes, the next week's row beside it.
-internal class WeekDays(context: Context, private val host: WeekHost, private val columns: WeekColumns) : ViewGroup(context) {
+internal class WeekDays(context: Context, private val host: WeekHost, private val columns: WeekColumns) :
+    PagePair<WeekDays.Row>(context) {
+    override val margin: Int get() = columns.gutter - columns.gap
     private val density = resources.displayMetrics.density
     private val namePaint = context.textPaint(12f, 600)
     private val numbers = DayNumbers(context.textPaint(20f, 600))
     private val nameLine = Math.round(context.sp(15f))
     private val dateLine = Math.round(context.sp(24f))
-    private var pressColour = host.palette.PrimaryText
-    private var row = Row(context)
-    private var other = Row(context)
-    private var paired = false
 
     // Where the heading ends and the days begin.
     var topPx = 0
@@ -632,76 +462,37 @@ internal class WeekDays(context: Context, private val host: WeekHost, private va
     // The bottom edge, which the week scrolls beneath and its first hour opens against.
     val solidBottom: Int get() = topPx + Math.round(3f * density) + nameLine + dateLine + Math.round(11f * density)
 
-    init {
-        other.visibility = GONE
-        addView(row)
-        addView(other)
-    }
+    override fun create() = Row(context)
 
-    // The week on show: its Monday, today's place in it or -1, and how its days are named
-    // and spoken.
-    fun show(monday: LocalDate, today: Int, locale: Locale, spoken: DateTimeFormatter) = row.bind(monday, today, locale, spoken)
+    // The week on show: its Monday, and today's place in it or -1.
+    fun show(monday: LocalDate, today: Int) = page.bind(monday, today)
 
-    fun openOther(monday: LocalDate, today: Int, locale: Locale, spoken: DateTimeFormatter) {
-        paired = true
-        other.visibility = VISIBLE
-        other.bind(monday, today, locale, spoken)
-    }
-
-    fun swap() {
-        val held = row
-        row = other
-        other = held
-    }
-
-    fun slide(selected: Float, leaving: Float) {
-        row.translationX = selected
-        other.translationX = leaving
-    }
-
-    fun closeOther() {
-        other.visibility = GONE
-        paired = false
-        slide(0f, 0f)
+    fun openOther(monday: LocalDate, today: Int) {
+        showOther()
+        other.bind(monday, today)
     }
 
     // Each step redraws the days in its colours; only a flip of light and dark changes the ink
     // their ripples are made in.
-    fun paletteChanged() {
-        val ink = host.palette.PrimaryText
-        row.repaint(ink)
-        other.repaint(ink)
-        pressColour = ink
-    }
-
-    override fun drawChild(canvas: Canvas, child: View, drawingTime: Long): Boolean {
-        if (!paired) return super.drawChild(canvas, child, drawingTime)
-        canvas.save()
-        canvas.clipRect((columns.gutter - columns.gap).toFloat(), 0f, width.toFloat(), height.toFloat())
-        val more = super.drawChild(canvas, child, drawingTime)
-        canvas.restore()
-        return more
+    fun paletteChanged(flipped: Boolean) {
+        page.repaint(flipped)
+        other.repaint(flipped)
     }
 
     override fun onMeasure(widthSpec: Int, heightSpec: Int) {
         setMeasuredDimension(MeasureSpec.getSize(widthSpec), solidBottom)
     }
 
-    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
-        columns.fit(right - left)
-        row.layout(0, 0, right - left, bottom - top)
-        other.layout(0, 0, right - left, bottom - top)
-    }
-
     // One week's seven dates.
-    private inner class Row(context: Context) : ViewGroup(context) {
+    inner class Row(context: Context) : ViewGroup(context) {
         private var monday: LocalDate? = null
         private var today = -1
 
-        fun bind(monday: LocalDate, today: Int, locale: Locale, spoken: DateTimeFormatter) {
+        fun bind(monday: LocalDate, today: Int) {
             if (monday == this.monday && today == this.today) return
             this.monday = monday
             this.today = today
+            val locale = resources.configuration.locales[0]
             for (day in 0..6) {
                 val date = monday.plusDays(day.toLong())
                 val head = getChildAt(day) as Head? ?: Head(context, day, date.dayOfWeek.getDisplayName(TextStyle.SHORT, locale))
@@ -709,14 +500,14 @@ internal class WeekDays(context: Context, private val host: WeekHost, private va
                         addView(it)
                         place(it, day)
                     }
-                head.bind(date.dayOfMonth.toString(), date.format(spoken), day == today)
+                head.bind(date.dayOfMonth.toString(), date.format(dateFormatter(FullDate, locale)), day == today)
             }
         }
 
-        fun repaint(ink: Int) {
+        fun repaint(flipped: Boolean) {
             for (day in 0 until childCount) {
                 val head = getChildAt(day)
-                if (ink != pressColour) head.rippleOver(ink, 8f * density)
+                if (flipped) head.rippleOver(host.palette.PrimaryText, 8f * density)
                 head.invalidate()
             }
         }
@@ -743,7 +534,7 @@ internal class WeekDays(context: Context, private val host: WeekHost, private va
             isClickable = true
             // Its own ripple shows the focus, as the heading's does.
             defaultFocusHighlightEnabled = false
-            rippleOver(pressColour, 8f * density)
+            rippleOver(host.palette.PrimaryText, 8f * density)
             setOnClickListener { host.onDayOpen(day) }
         }
 

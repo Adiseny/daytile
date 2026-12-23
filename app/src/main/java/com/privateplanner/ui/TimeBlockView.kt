@@ -16,10 +16,12 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction
 import com.privateplanner.domain.BlockLayout
 import com.privateplanner.domain.MovePlacement
+import com.privateplanner.domain.OverlapPolicy
 import com.privateplanner.domain.PlannerBlock
 import com.privateplanner.domain.TimeFormatter
 import com.privateplanner.domain.TimeSnapper
 import com.privateplanner.domain.blockBackgroundArgb
+import java.time.LocalDate
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.max
@@ -65,8 +67,35 @@ internal fun titleFollowOffsetPx(
     return Math.round((desiredTitleTop - 8f * density).coerceAtLeast(0f).coerceAtMost(maxOffset))
 }
 
-// Tiles draw one at a time on the main thread, each setting what it needs, so they share one paint.
+// Views draw one at a time on the main thread, each setting what it needs, so they share one paint.
 internal val TilePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+internal fun Canvas.box(left: Float, top: Float, right: Float, bottom: Float, radius: Float, colour: Int) {
+    TilePaint.style = Paint.Style.FILL
+    TilePaint.color = colour
+    drawRoundRect(left, top, right, bottom, radius, radius, TilePaint)
+}
+
+// Just inside a box's edge: a whole number of pixels thick, its corners smaller by half of that.
+internal fun Canvas.outline(left: Float, top: Float, right: Float, bottom: Float, radius: Float, thickness: Float, colour: Int) {
+    val stroke = min(ceil(thickness), ceil(min(right - left, bottom - top) / 2))
+    val half = stroke / 2
+    val corner = max(radius - half, 0f)
+    TilePaint.style = Paint.Style.STROKE
+    TilePaint.strokeWidth = stroke
+    TilePaint.color = colour
+    drawRoundRect(left + half, top + half, right - half, bottom - half, corner, corner, TilePaint)
+}
+
+// The current time's line and the dot it starts from.
+internal fun Canvas.nowLine(x: Float, y: Float, right: Float, dot: Float, density: Float, colour: Int) {
+    TilePaint.style = Paint.Style.FILL
+    TilePaint.strokeWidth = 2f * density
+    TilePaint.color = colour
+    drawLine(x, y, right, y, TilePaint)
+    drawCircle(x, y, dot, TilePaint)
+}
+
 private val TextPaints = LongSparseArray<TextPaint>()
 
 // Tiles share a text paint per size and weight; each sets its ink as it draws.
@@ -88,10 +117,30 @@ internal const val NextDayAction = 0x7f000008
 // Between the day and the week, for a service that cannot pinch.
 internal const val WeekAction = 0x7f000009
 
+// What the blocks of both views ask of the screen.
+internal interface TileHost {
+    val palette: PlannerPalette
+    // The bottom edge of the heading's solid part, where the top scroll zone begins.
+    val headerHeightPx: Int
+    // The viewport's bottom edge above the navigation bar.
+    val visibleBottomPx: Int
+    fun scrollTimelineBy(delta: Float): Boolean
+    fun haptic(constant: Int)
+    fun overlapPolicy(date: LocalDate, blockId: Long): OverlapPolicy
+    fun onBlockTap(block: PlannerBlock)
+    fun onBlockRename(block: PlannerBlock)
+    fun onBlockDelete(block: PlannerBlock)
+    fun onBlockMove(block: PlannerBlock, date: LocalDate, startMinutes: Int): Boolean
+    fun onBlockResize(block: PlannerBlock, durationMinutes: Int): Boolean
+}
+
 // Most tiles are never queried by an accessibility service. Build their spoken text
 // only when requested, including the current resize preview in both nodes and events.
 internal abstract class BlockTile(context: Context, block: PlannerBlock, columns: BlockLayout) :
-    View(context), EdgeDragged, Runnable {
+    View(context), Runnable {
+    protected abstract val host: TileHost
+    // The minutes an accessibility action moves or resizes by.
+    protected open val step: Int get() = TimeSnapper.SnapMinutes
     protected val density = resources.displayMetrics.density
     var block = block
         private set
@@ -127,19 +176,73 @@ internal abstract class BlockTile(context: Context, block: PlannerBlock, columns
         info.addAction(AccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, "Open actions"))
         info.addAction(AccessibilityAction(RenameAction, "Rename"))
         info.addAction(AccessibilityAction(DeleteAction, "Delete"))
+        if (this is WeekTile) {
+            info.addAction(AccessibilityAction(PreviousDayAction, "Move to the day before"))
+            info.addAction(AccessibilityAction(NextDayAction, "Move to the day after"))
+        }
+        info.addAction(AccessibilityAction(EarlierAction, "Move earlier $step minutes"))
+        info.addAction(AccessibilityAction(LaterAction, "Move later $step minutes"))
+        info.addAction(AccessibilityAction(ShortenAction, "Shorten $step minutes"))
+        info.addAction(AccessibilityAction(LengthenAction, "Lengthen $step minutes"))
+    }
+
+    override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean {
+        when (action) {
+            AccessibilityNodeInfo.ACTION_CLICK -> host.onBlockTap(block)
+            RenameAction -> host.onBlockRename(block)
+            DeleteAction -> host.onBlockDelete(block)
+            PreviousDayAction -> return moveBy(-1, 0)
+            NextDayAction -> return moveBy(1, 0)
+            EarlierAction -> return moveBy(0, -step)
+            LaterAction -> return moveBy(0, step)
+            ShortenAction -> return resizeBy(-step)
+            LengthenAction -> return resizeBy(step)
+            else -> return super.performAccessibilityAction(action, arguments)
+        }
+        return true
+    }
+
+    private fun moveBy(days: Int, minutes: Int): Boolean {
+        val date = block.date.plusDays(days.toLong())
+        val start = TimeSnapper.clampStart(block.startMinutes + minutes, block.durationMinutes)
+        // Another day is one of the same week, which is on show.
+        if (if (days == 0) start == block.startMinutes else date.weekStart() != block.date.weekStart()) return false
+        return host.overlapPolicy(date, block.id).canPlace(start, block.durationMinutes) && host.onBlockMove(block, date, start)
+    }
+
+    private fun resizeBy(minutes: Int): Boolean {
+        val duration = TimeSnapper.clampDuration(block.startMinutes, block.durationMinutes + minutes)
+        if (duration == block.durationMinutes) return false
+        return host.overlapPolicy(block.date, block.id).canPlace(block.startMinutes, duration) && host.onBlockResize(block, duration)
+    }
+
+    // Every snapped step ticks unless the spot is unusable; only a savable one may be dropped on.
+    protected fun ticks(date: LocalDate, startMinutes: Int, durationMinutes: Int): Boolean {
+        val placement = host.overlapPolicy(date, block.id).placement(startMinutes, durationMinutes)
+        if (placement != MovePlacement.Invalid) host.haptic(HapticFeedbackConstants.TEXT_HANDLE_MOVE)
+        return placement == MovePlacement.Savable
     }
 
     protected fun descriptionChanged() = sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
 
-    protected fun border(canvas: Canvas, w: Float, h: Float, radius: Float, ink: Int, active: Boolean) {
-        val stroke = min(ceil((if (active) 1.5f else 1f) * density), ceil(min(w, h) / 2))
-        val half = stroke / 2
-        val corner = max(radius - half, 0f)
-        TilePaint.style = Paint.Style.STROKE
-        TilePaint.strokeWidth = stroke
-        TilePaint.color = withAlpha(ink, 0.30f)
-        canvas.drawRoundRect(half, half, w - half, h - half, corner, corner, TilePaint)
+    // Painted solid, in the colour its wash has over the paper: a tile may reach into the
+    // week's next band, whose edge must not show through it, and one being carried must hide
+    // what it passes over.
+    protected fun fill(canvas: Canvas, w: Float, h: Float, radius: Float, active: Boolean) = canvas.box(
+        0f, 0f, w, h, radius,
+        compositedTileBackground(blockBackgroundArgb(block.startMinutes, columns.columnIndex), host.palette, active)
+    )
+
+    protected fun handle(canvas: Canvas, w: Float, top: Float, width: Float, height: Float, ink: Int) {
+        val left = (w - width) / 2f
+        canvas.box(
+            left, top, left + width, top + height, height / 2f,
+            withAlpha(ink, if (phase == Resizing) ResizeHandleHeldAlpha else ResizeHandleAlpha)
+        )
     }
+
+    protected fun border(canvas: Canvas, w: Float, h: Float, radius: Float, ink: Int, active: Boolean) =
+        canvas.outline(0f, 0f, w, h, radius, (if (active) 1.5f else 1f) * density, withAlpha(ink, 0.30f))
 
     protected var contentStale = true
 
@@ -169,16 +272,17 @@ internal abstract class BlockTile(context: Context, block: PlannerBlock, columns
     protected var totalDy = 0f
     protected var touchSlop = 0f
     private var holdLimit = 0f
-    protected var hasDragged = false
+    var hasDragged = false
+        private set
     protected var lastSnapped = 0
     protected var lastSavable = 0
     protected var initialScroll = 0
     protected var initialPointerViewportY = 0f
     protected var autoScroll: EdgeAutoScroll? = null
 
-    override val pointerViewportY: Float get() = initialPointerViewportY + totalDy
-    override val scrollsAtEdges: Boolean get() = hasDragged
-    override fun edgeScrolled() = if (phase == Moving) moveTo() else resizeTo()
+    // Where the finger is in the viewport, and to follow the timeline once it has scrolled.
+    val pointerViewportY: Float get() = initialPointerViewportY + totalDy
+    fun edgeScrolled() = if (phase == Moving) moveTo() else resizeTo()
 
     protected fun outsideHold() = totalDx * totalDx + totalDy * totalDy > holdLimit
     protected open fun begin(event: MotionEvent) {}
@@ -257,7 +361,7 @@ internal const val Resizing = 3
 // A tap opens its actions, a hold moves it, and its lower handle or centre lane resizes it.
 internal class TimeBlockView(
     context: Context,
-    private val host: TimelineHost,
+    override val host: TimelineHost,
     private val day: DayView,
     block: PlannerBlock,
     columns: BlockLayout
@@ -433,16 +537,13 @@ internal class TimeBlockView(
         // Only a block lifted to be moved changes its look, for as long as it is lifted. One
         // whose edge is held stays as it is, and its handle darkens.
         val active = phase == Moving || day.isLifted(block.id)
-        val background = blockBackgroundArgb(block.startMinutes, columns.columnIndex)
         val ink = tileInkFor(host.palette)
         val w = width.toFloat()
         val h = visualHeightPx.toFloat()
         canvas.save()
         canvas.translate(0f, visualOffsetPx.toFloat())
         val radius = min((if (displayedDurationMinutes <= QuickResizeMaxDurationMinutes) 13f else 16f) * density, min(w, h) / 2f)
-        TilePaint.style = Paint.Style.FILL
-        TilePaint.color = compositedTileBackground(background, host.palette, active)
-        canvas.drawRoundRect(0f, 0f, w, h, radius, radius, TilePaint)
+        fill(canvas, w, h, radius, active)
 
         val follow = titleOffset()
         followOffset = follow
@@ -450,15 +551,8 @@ internal class TimeBlockView(
         meta?.draw(canvas, titleX.toFloat(), (metaY + follow).toFloat(), ink)
         duration?.draw(canvas, durationX.toFloat(), durationY.toFloat(), ink)
 
-        val handleWidth = ResizeHandleWidth * density
         val handleHeight = ResizeHandleHeight * density
-        val handleLeft = (w - handleWidth) / 2f
-        val handleTop = h - ResizeHandleBottomPadding * density - handleHeight
-        TilePaint.color = withAlpha(ink, if (phase == Resizing) ResizeHandleHeldAlpha else ResizeHandleAlpha)
-        canvas.drawRoundRect(
-            handleLeft, handleTop, handleLeft + handleWidth, handleTop + handleHeight, handleHeight / 2f, handleHeight / 2f, TilePaint
-        )
-
+        handle(canvas, w, h - ResizeHandleBottomPadding * density - handleHeight, ResizeHandleWidth * density, handleHeight, ink)
         border(canvas, w, h, radius, ink, active)
         canvas.restore()
     }
@@ -475,7 +569,7 @@ internal class TimeBlockView(
     override fun tap() {
         // With blocks lifted a tap lifts another or puts one down.
         if (!day.manyFingers) {
-            if (day.hasLifted) day.toggle(block.id) else host.onBlockTap(block.id)
+            if (day.hasLifted) day.toggle(block.id) else host.onBlockTap(block)
         }
     }
 
@@ -487,26 +581,9 @@ internal class TimeBlockView(
         // A stroke that follows a scroll at once goes on scrolling, wherever it lands, and
         // one on a lifted block carries it.
         startsLifted = day.isLifted(block.id)
-        startsInResizeZone = !startsLifted &&
-            SystemClock.uptimeMillis() - host.lastScrollMillis >= ScrollOwnsTouchMillis && TimelineGeometry.isInResizeZone(
-            x = event.x,
-            yInVisual = downY,
-            blockWidthPx = width.toFloat(),
-            visualHeightPx = heightPx,
-            durationMinutes = initialDuration,
-            laneFraction = ResizeLaneFraction,
-            minimumTouchTargetPx = MinimumTouchTarget * density,
-            quickResizeMaxDurationMinutes = QuickResizeMaxDurationMinutes
-        )
-        startsOnResizeHandle = TimelineGeometry.isInResizeHandle(
-            x = event.x,
-            yInVisual = downY,
-            blockWidthPx = width.toFloat(),
-            visualHeightPx = heightPx,
-            handleHitWidthPx = ResizeHandleLongPressHitWidth * density,
-            handleHitHeightPx = ResizeHandleLongPressHitHeight * density,
-            handleBottomPaddingPx = ResizeHandleBottomPadding * density
-        )
+        startsInResizeZone = !startsLifted && SystemClock.uptimeMillis() - host.lastScrollMillis >= ScrollOwnsTouchMillis &&
+            isInResizeZone(event.x, downY, width.toFloat(), heightPx, initialDuration, density)
+        startsOnResizeHandle = isInResizeHandle(event.x, downY, width.toFloat(), heightPx, density)
         quickResizeDragThreshold = max(touchSlop, QuickResizeDragThreshold * density)
         if (startsInResizeZone || startsLifted) parent.requestDisallowInterceptTouchEvent(true)
     }
@@ -574,12 +651,6 @@ internal class TimeBlockView(
         autoScroll = EdgeAutoScroll(host, density, this, ResizeScrollSpeed)
     }
 
-    // Every snapped step ticks unless the spot is unusable; only a savable one may be dropped on.
-    private fun ticks(placement: MovePlacement): Boolean {
-        if (placement != MovePlacement.Invalid) host.haptic(HapticFeedbackConstants.TEXT_HANDLE_MOVE)
-        return placement == MovePlacement.Savable
-    }
-
     override fun moveTo() {
         val delta = TimeSnapper.deltaMinutesFromY(totalDy + (host.scrollPx - initialScroll), hourPx)
         val together = day.isLifted(block.id)
@@ -599,7 +670,7 @@ internal class TimeBlockView(
                 host.haptic(HapticFeedbackConstants.TEXT_HANDLE_MOVE)
                 lastSavable = snapped
             }
-        } else if (ticks(host.overlapPolicy(block.id).placement(snapped, initialDuration))) {
+        } else if (ticks(block.date, snapped, initialDuration)) {
             lastSavable = snapped
         }
     }
@@ -614,7 +685,7 @@ internal class TimeBlockView(
         lastSnapped = snapped
         day.place(this)
         descriptionChanged()
-        if (ticks(host.overlapPolicy(block.id).placement(initialStart, snapped))) lastSavable = snapped
+        if (ticks(block.date, initialStart, snapped)) lastSavable = snapped
     }
 
     override fun dropped(was: Int, cancelled: Boolean) {
@@ -627,8 +698,8 @@ internal class TimeBlockView(
                 day.putDownAll()
             }
         } else if (!cancelled) {
-            if (was == Moving && lastSavable != initialStart) host.onBlockMove(block.id, lastSavable)
-            if (was == Resizing && lastSavable != initialDuration) host.onBlockResize(block.id, lastSavable)
+            if (was == Moving && lastSavable != initialStart) host.onBlockMove(block, block.date, lastSavable)
+            if (was == Resizing && lastSavable != initialDuration) host.onBlockResize(block, lastSavable)
         }
         translationY = 0f
         translationZ = 0f
@@ -636,47 +707,5 @@ internal class TimeBlockView(
         day.place(this)
         invalidate()
         if (was == Resizing) descriptionChanged()
-    }
-
-    // --- Accessibility --------------------------------------------------------------
-
-    private fun moveBy(deltaMinutes: Int): Boolean {
-        val target = TimeSnapper.clampStart(block.startMinutes + deltaMinutes, block.durationMinutes)
-        if (target == block.startMinutes) return false
-        return host.overlapPolicy(block.id).canPlace(target, block.durationMinutes) && host.onBlockMove(block.id, target)
-    }
-
-    private fun resizeBy(deltaMinutes: Int): Boolean {
-        val target = TimeSnapper.clampDuration(block.startMinutes, block.durationMinutes + deltaMinutes)
-        if (target == block.durationMinutes) return false
-        return host.overlapPolicy(block.id).canPlace(block.startMinutes, target) && host.onBlockResize(block.id, target)
-    }
-
-    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
-        super.onInitializeAccessibilityNodeInfo(info)
-        info.addAction(AccessibilityAction(EarlierAction, "Move earlier 5 minutes"))
-        info.addAction(AccessibilityAction(LaterAction, "Move later 5 minutes"))
-        info.addAction(AccessibilityAction(ShortenAction, "Shorten 5 minutes"))
-        info.addAction(AccessibilityAction(LengthenAction, "Lengthen 5 minutes"))
-    }
-
-    override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean = when (action) {
-        AccessibilityNodeInfo.ACTION_CLICK -> {
-            host.onBlockTap(block.id)
-            true
-        }
-        RenameAction -> {
-            host.onBlockRename(block.id)
-            true
-        }
-        DeleteAction -> {
-            host.onBlockDelete(block.id)
-            true
-        }
-        EarlierAction -> moveBy(-TimeSnapper.SnapMinutes)
-        LaterAction -> moveBy(TimeSnapper.SnapMinutes)
-        ShortenAction -> resizeBy(-TimeSnapper.SnapMinutes)
-        LengthenAction -> resizeBy(TimeSnapper.SnapMinutes)
-        else -> super.performAccessibilityAction(action, arguments)
     }
 }

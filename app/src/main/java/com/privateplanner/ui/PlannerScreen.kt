@@ -8,7 +8,6 @@ import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.LinearGradient
 import android.graphics.Paint
-import android.graphics.Rect
 import android.graphics.Shader
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
@@ -20,12 +19,14 @@ import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.ViewGroup
+import android.view.ViewPropertyAnimator
 import android.view.WindowInsets
 import android.view.WindowInsetsAnimation
 import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
-import android.widget.ScrollView
 import com.privateplanner.domain.OverlapPolicy
 import com.privateplanner.domain.PlannerBlock
 import com.privateplanner.domain.TimeSnapper
@@ -39,12 +40,8 @@ import java.time.format.TextStyle
 import java.util.Collections
 import java.util.Locale
 import kotlin.math.abs
-import kotlin.math.ceil
-import kotlin.math.exp
-import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.sin
 import kotlin.math.sqrt
 
 internal const val HeadingDate = 0
@@ -63,15 +60,12 @@ internal fun dateFormatter(kind: Int, locale: Locale): DateTimeFormatter =
         ?: DateTimeFormatter.ofPattern(DatePatterns[kind], locale).also { DateFormatters[kind] = it }
 
 // Launch's main-thread work that can be done ahead, on the warm-up thread, in the order
-// the main thread comes to it: the palette as the window is styled, the locale's day and
-// month names (the first format loads them) as the heading is set, the grid labels at the
-// first draw, and the date sheet's names when it is first opened. Whatever is not ready in
-// time is done where it was.
+// the main thread comes to it: the locale's day and month names (the first format loads
+// them) as the heading is set, the grid labels at the first draw, and the date sheet's names
+// when it is first opened. Whatever is not ready in time is done where it was.
 internal fun Context.warmUpInterface() {
-    val now = TimeSnapper.localNowMillis()
-    displayedPaletteForMinute(TimeSnapper.minuteOfDay(now))
     val locale = Locale.getDefault()
-    val today = TimeSnapper.dateOf(now)
+    val today = TimeSnapper.dateOf(TimeSnapper.localNowMillis())
     today.format(dateFormatter(HeadingDate, locale))
     prepareGridLabels()
     prepareDateSheet(locale, today)
@@ -117,7 +111,7 @@ internal open class PlannerScreen(
     private val locale: Locale = resources.configuration.locales[0]
 
     // Before the views below, which read it as they are built.
-    final override var palette: PlannerPalette = displayedPaletteForMinute(TimeSnapper.minuteOfDay(TimeSnapper.localNowMillis()))
+    final override var palette: PlannerPalette = paletteForMinute(paletteStep(TimeSnapper.minuteOfDay(TimeSnapper.localNowMillis())))
         private set
 
     private val scroll = TimelineScroll(context)
@@ -129,24 +123,38 @@ internal open class PlannerScreen(
             context.createConfigurationContext(Configuration(resources.configuration).apply { fontScale = WeekLargestText }),
         this, week.columns
     )
+    // What goes across when the day changes, and when the week does.
+    private val dayPages = arrayOf<PagePair<*>>(day)
+    private val weekPages = arrayOf<PagePair<*>>(week, weekDays)
+    private val pages: Array<PagePair<*>> get() = if (modeWeek) weekPages else dayPages
     private val header = Header(context)
     private val snackbars = SnackbarHost(context)
     private var scrim: View? = null
     private var sheetFrame: FrameLayout? = null
     private var sheetContent: View? = null
     private var shownSheet: PlannerSheet? = null
+    private var todos: TodoList? = null
+    // The day is to come up in the next layout, and once more when the keyboard follows a sheet
+    // just opened. A change to the list alone never moves it.
+    private var revealing = false
+    private var opening = false
+
+    // Whichever of the two is on show.
+    private val scrolled: PlannerScroll get() = if (modeWeek) weekScroll else scroll
 
     private var shownDate: LocalDate? = null
     private var today: LocalDate = TimeSnapper.dateOf(TimeSnapper.localNowMillis())
 
-    private var statusTop = 0
     private var navigationBottom = 0
     private var imeBottom = 0
     private var imeAnimating = false
+    // Where the keyboard is or is on its way to, and its height when last up, which the to-do
+    // list leaves room for from the start: it rises with the text box and never changes size.
+    private var imeTarget = 0
+    private var imeHeight = 0
     // Android 15 and later: the height of a navigation bar with buttons, which the screen
     // backs with the bar's colour as earlier versions' own bar did. Zero with gestures.
     private var navigationButtons = 0
-    private val navigationPaint = Paint()
 
     // Where the timeline opens, taken once. Until the first layout applies it, it also
     // stands in for the scroll position, so a dense day builds only the tiles it will show.
@@ -208,11 +216,11 @@ internal open class PlannerScreen(
             week.today = todayIn(viewModel.selectedDate)
             showWeekDays()
         }
-        val step = displayedPaletteForMinute(minute)
-        if (step !== palette) {
-            val flipped = step.LightBackground != palette.LightBackground
-            palette = step
-            paletteChanged(flipped)
+        val step = paletteStep(minute)
+        if (step != palette.Minute) {
+            val light = palette.LightBackground
+            palette = paletteForMinute(step)
+            paletteChanged(palette.LightBackground != light)
         }
         postDelayed(clock, (TimeSnapper.MillisPerMinute - Math.floorMod(now, TimeSnapper.MillisPerMinute)).coerceAtLeast(250L))
     }
@@ -224,9 +232,8 @@ internal open class PlannerScreen(
     private fun paletteChanged(flipped: Boolean) {
         day.paletteChanged()
         week.paletteChanged()
-        weekDays.paletteChanged()
-        header.invalidate()
-        snackbars.paletteChanged()
+        weekDays.paletteChanged(flipped)
+        header.paletteChanged(flipped)
         if (flipped && sheetContent != null) {
             val typed = (sheetContent as? InputSheet)?.text
             val month = (sheetContent as? DateSheet)?.visibleMonth
@@ -286,7 +293,7 @@ internal open class PlannerScreen(
         }
         if (modeWeek) {
             val monday = date.weekStart()
-            for (index in 0..6) week.setDay(index, viewModel.cachedBlocks(monday.plusDays(index.toLong())) ?: Collections.emptyList())
+            for (index in 0..6) week.setDay(index, cachedBlocks(monday.plusDays(index.toLong())))
             week.today = todayIn(date)
             showWeekDays()
         }
@@ -311,10 +318,7 @@ internal open class PlannerScreen(
         return if (days in 0..6) days.toInt() else -1
     }
 
-    private fun weekLists(date: LocalDate): Array<List<PlannerBlock>> {
-        val monday = date.weekStart()
-        return Array(7) { viewModel.cachedBlocks(monday.plusDays(it.toLong())) ?: Collections.emptyList() }
-    }
+    private fun cachedBlocks(date: LocalDate): List<PlannerBlock> = viewModel.cachedBlocks(date) ?: Collections.emptyList()
 
     // The week's heading is its month alone: its dates stand over its columns, and travel
     // with them. A week that runs from one month into the next names both, and one outside
@@ -335,7 +339,7 @@ internal open class PlannerScreen(
     // The dates of the selected day's week, over its columns.
     private fun showWeekDays() {
         val date = viewModel.selectedDate
-        weekDays.show(date.weekStart(), todayIn(date), locale, dateFormatter(FullDate, locale))
+        weekDays.show(date.weekStart(), todayIn(date))
     }
 
     // The day's name and, on today, the current time: what stays put while blocks change places.
@@ -366,7 +370,7 @@ internal open class PlannerScreen(
         val snackbar = viewModel.snackbar
         when {
             viewModel.sheet != null -> viewModel.dismissSheet()
-            snackbar != null -> viewModel.clearSnackbar(snackbar.id)
+            snackbar != null -> viewModel.clearSnackbar(snackbar)
             day.hasLifted -> day.putDownAll()
             viewModel.week -> viewModel.showWeek(false)
             else -> viewModel.returnToToday()
@@ -391,21 +395,64 @@ internal open class PlannerScreen(
                 // The next block of a row: the sheet and its keyboard stay, emptied, and the
                 // day comes up so that the block just added, and where the next will start,
                 // show above them.
+                // One for the same minute has only had a to-do kept for later: the day stays put.
+                val advanced = sheet.value != shownSheet!!.value
                 shownSheet = sheet
-                row.clear()
-                val over = TimelineTopClearance * density + sheet.value / 60f * hourPx - scroll.scrollY -
-                    (sheetFrame!!.top + sheetFrame!!.translationY - context.px(RowClearance))
-                if (!modeWeek && over > 0f) scroll.smoothScrollBy(0, Math.round(over))
+                if (!sheet.keepsText) row.clear()
+                if (advanced) reveal()
             } else {
                 closeSheet()
                 if (sheet != null) openSheet(sheet, typed, month)
             }
         }
         when (val content = sheetContent) {
-            is InputSheet -> content.setError(viewModel.sheetError)
+            is InputSheet -> {
+                content.setError(viewModel.sheetError)
+                if (sheet!!.kind == PlannerSheet.Create) showTodos(content)
+            }
             is ActionsSheet -> viewModel.block(sheet!!.value)?.let { content.bind(it) }
             is DateSheet -> content.setReminders(viewModel.remindersOn)
         }
+    }
+
+    // The list goes between the scrim and the sheet, and only where there is something on it.
+    // What was last done to it is taken back from the sheet, which covers the message.
+    private fun showTodos(content: InputSheet) {
+        val left = viewModel.todos
+        if (left.isEmpty()) {
+            removeView(todos)
+            todos = null
+        } else {
+            val list = todos ?: TodoList(context, palette, { viewModel.planTodo(it) }, {
+                haptic(HapticFeedbackConstants.LONG_PRESS)
+                viewModel.deleteTodo(it)
+            }) { (sheetContent as? InputSheet)?.more = todos?.canScrollVertically(1) == true }
+            list.show(left)
+            if (todos == null) {
+                todos = list
+                addView(list, indexOfChild(sheetFrame), LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
+            }
+        }
+        content.undoable = viewModel.snackbar?.takeIf { it.ofTodo }?.message
+    }
+
+    private fun reveal() {
+        revealing = true
+        requestLayout()
+    }
+
+    // The day comes up, by no more than it takes, for where the block will start to show above
+    // what stands over it, and stays there: what is put on it does not move away again.
+    private fun revealStart() {
+        val frame = sheetFrame ?: return
+        val list = todos
+        if (modeWeek && list == null) return
+        // One seen before is on its way again; the first, or none, is not counted on.
+        val keyboard = if (opening) imeHeight else imeTarget
+        val covered = if (list != null) list.firstTop + listShift(keyboard) else frame.top + frame.translationY
+        val start = shownSheet!!.value / 60f
+        val y = if (modeWeek) week.topPx + start * week.hourPx else TimelineTopClearance * density + start * hourPx
+        scrolled.raiseTo(Math.round(y - covered) + context.px(RowClearance))
     }
 
     private fun openSheet(sheet: PlannerSheet, typed: String?, month: java.time.YearMonth?) {
@@ -413,10 +460,10 @@ internal open class PlannerScreen(
         val content: View = when (sheet.kind) {
             PlannerSheet.Create -> {
                 title = "Add block"
-                InputSheet(context, palette, "", "Add", { viewModel.createBlock(it) }) {
+                InputSheet(context, palette, "", "Add", { viewModel.createBlock(it) }, {
                     // The keyboard's key adds and stays for the next; on nothing, it is done.
                     if (it.isBlankTitle()) viewModel.dismissSheet() else viewModel.createBlock(it, again = true)
-                }
+                }, { viewModel.createTodo(it) }) { viewModel.snackbar?.let { viewModel.undoDelete(it) } }
             }
             PlannerSheet.Rename -> {
                 title = "Rename block"
@@ -457,6 +504,8 @@ internal open class PlannerScreen(
         }
         sheetContent = content
         shownSheet = sheet
+        opening = sheet.kind == PlannerSheet.Create && viewModel.todos.isNotEmpty()
+        if (opening) reveal()
         placeSheet()
         setBehindSheet(true)
         (content as? InputSheet)?.open(typed)
@@ -466,7 +515,9 @@ internal open class PlannerScreen(
     private fun closeSheet() {
         if (sheetContent == null) return
         removeView(sheetFrame)
+        removeView(todos)
         removeView(scrim)
+        todos = null
         sheetFrame = null
         scrim = null
         sheetContent = null
@@ -504,6 +555,7 @@ internal open class PlannerScreen(
 
     private fun applyInsets(insets: WindowInsets) {
         val keyboard: Int
+        val statusTop: Int
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             statusTop = insets.getInsets(WindowInsets.Type.statusBars()).top
             navigationBottom = insets.getInsets(WindowInsets.Type.navigationBars()).bottom
@@ -511,8 +563,9 @@ internal open class PlannerScreen(
         } else {
             @Suppress("DEPRECATION")
             statusTop = insets.systemWindowInsetTop
+            // The window's own: its decor uses up the stable insets it hands down.
             @Suppress("DEPRECATION")
-            navigationBottom = insets.stableInsetBottom
+            navigationBottom = rootWindowInsets?.stableInsetBottom ?: 0
             @Suppress("DEPRECATION")
             keyboard = insets.systemWindowInsetBottom.takeIf { it > navigationBottom } ?: 0
         }
@@ -527,6 +580,14 @@ internal open class PlannerScreen(
         placeWeek()
         val edge = context.px(16f)
         snackbars.setPadding(edge, edge, edge, edge + navigationBottom)
+        if (keyboard != imeTarget) {
+            imeTarget = keyboard
+            if (keyboard > 0) {
+                if (opening && keyboard != imeHeight) reveal()
+                opening = false
+                imeHeight = keyboard
+            }
+        }
         if (!imeAnimating) {
             imeBottom = keyboard
             placeSheet()
@@ -557,18 +618,44 @@ internal open class PlannerScreen(
         })
     }
 
-    // Above the keyboard while there is one, above the navigation bar otherwise.
+    // Laid out for no keyboard, and raised by as much as one needs.
     private fun placeSheet() {
         val frame = sheetFrame ?: return
-        frame.translationY = -imeBottom.toFloat()
-        frame.setPadding(0, 0, 0, if (imeBottom > 0) context.px(8f) else navigationBottom)
+        frame.setPadding(0, 0, 0, underSheet(0))
+        frame.translationY = (underSheet(0) - underSheet(imeBottom)).toFloat()
+        todos?.translationY = listShift(imeBottom)
+    }
+
+    // Clear of the keyboard or of the navigation bar, whichever is higher: a keyboard on its
+    // way out sets the sheet down on the bar and goes on without it.
+    private fun underSheet(keyboard: Int): Int = max(keyboard + context.px(8f), navigationBottom)
+
+    // The list is laid out for the keyboard up, and is this much lower with it elsewhere.
+    private fun listShift(keyboard: Int): Float = (underSheet(roomForKeyboard) - underSheet(keyboard)).toFloat()
+
+    private val roomForKeyboard: Int get() = if (imeHeight > 0) imeHeight else Math.round(measuredHeight * KeyboardShare)
+
+    // The list's place depends on the heading's height and the sheet's, measured with it.
+    override fun onMeasure(widthSpec: Int, heightSpec: Int) {
+        super.onMeasure(widthSpec, heightSpec)
+        val list = todos ?: return
+        val place = list.layoutParams as LayoutParams
+        val top = headerHeightPx + context.px(TodoClearance)
+        val bottom = underSheet(roomForKeyboard) + sheetContent!!.measuredHeight
+        list.translationY = listShift(imeBottom)
+        if (place.topMargin == top && place.bottomMargin == bottom) return
+        place.topMargin = top
+        place.bottomMargin = bottom
+        measureChildWithMargins(list, widthSpec, 0, heightSpec, 0)
     }
 
     override fun dispatchDraw(canvas: Canvas) {
         super.dispatchDraw(canvas)
         if (navigationButtons == 0) return
-        navigationPaint.color = navigationBarColour(palette, dimmed = shownSheet != null)
-        canvas.drawRect(0f, (height - navigationButtons).toFloat(), width.toFloat(), height.toFloat(), navigationPaint)
+        canvas.box(
+            0f, (height - navigationButtons).toFloat(), width.toFloat(), height.toFloat(), 0f,
+            navigationBarColour(palette, dimmed = shownSheet != null)
+        )
     }
 
     // --- Day swipe: a horizontal drag that began as one carries the day's blocks with it
@@ -663,10 +750,11 @@ internal open class PlannerScreen(
         headingNext = false
         slideChangesHeading = !modeWeek || weekTitle(date) != header.title
         if (modeWeek) {
-            week.openOther(weekLists(date), todayIn(date))
-            weekDays.openOther(date.weekStart(), todayIn(date), locale, dateFormatter(FullDate, locale))
+            val monday = date.weekStart()
+            week.openOther(Array(7) { cachedBlocks(monday.plusDays(it.toLong())) }, todayIn(date))
+            weekDays.openOther(monday, todayIn(date))
         } else {
-            day.openOther(viewModel.cachedBlocks(date) ?: Collections.emptyList())
+            day.openOther(cachedBlocks(date))
         }
         placeSlide()
     }
@@ -674,12 +762,7 @@ internal open class PlannerScreen(
     private fun winSlide(finger: Boolean) {
         slideWon = true
         shownDate = viewModel.selectedDate
-        if (modeWeek) {
-            week.swapPages()
-            weekDays.swap()
-        } else {
-            day.swapDays()
-        }
+        for (pair in pages) pair.swap()
         aimHeading(finger)
     }
 
@@ -690,26 +773,14 @@ internal open class PlannerScreen(
         Choreographer.getInstance().removeFrameCallback(this)
         header.lean = 0f
         if (slideChangesHeading) showHeading(viewModel.selectedDate)
-        if (modeWeek) {
-            week.closeOther()
-            weekDays.closeOther()
-        } else {
-            day.closeOther()
-        }
+        for (pair in pages) pair.closeOther()
     }
 
     private fun placeSlide() {
         val across = slideDirection * travel
         val leaving = -across * slideAt
         val arriving = across * (1f - slideAt)
-        val selected = if (slideWon) arriving else leaving
-        val other = if (slideWon) leaving else arriving
-        if (modeWeek) {
-            week.slide(selected, other)
-            weekDays.slide(selected, other)
-        } else {
-            day.slide(selected, other)
-        }
+        for (pair in pages) if (slideWon) pair.slide(arriving, leaving) else pair.slide(leaving, arriving)
         header.lean = if (headingNext || !slideChangesHeading) 0f else {
             -slideDirection * HeadingLean * density * min(slideAt * travel / (DaySwipeThreshold * density), 1f)
         }
@@ -953,6 +1024,9 @@ internal open class PlannerScreen(
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         super.onLayout(changed, left, top, right, bottom)
         placeWeek()
+        if (!revealing) return
+        revealing = false
+        revealStart()
     }
 
     // --- What the day, the week and their blocks ask of the screen. To the week a day is
@@ -985,7 +1059,6 @@ internal open class PlannerScreen(
         val whole = scrollRemainder.toInt()
         if (whole == 0) return false
         scrollRemainder -= whole
-        val scrolled = if (modeWeek) weekScroll else scroll
         val before = scrolled.scrollY
         scrolled.scrollBy(0, whole)
         return scrolled.scrollY != before
@@ -1004,7 +1077,8 @@ internal open class PlannerScreen(
     private var policyBlockId = Long.MIN_VALUE
     private var policy: OverlapPolicy? = null
 
-    private fun policy(blocks: List<PlannerBlock>, blockId: Long): OverlapPolicy {
+    override fun overlapPolicy(date: LocalDate, blockId: Long): OverlapPolicy {
+        val blocks = cachedBlocks(date)
         if (blocks !== policyBlocks || blockId != policyBlockId) {
             policyBlocks = blocks
             policyBlockId = blockId
@@ -1013,27 +1087,32 @@ internal open class PlannerScreen(
         return policy!!
     }
 
-    override fun overlapPolicy(blockId: Long): OverlapPolicy = policy(viewModel.blocks, blockId)
-
-    override fun overlapPolicy(day: Int, blockId: Long): OverlapPolicy =
-        policy(viewModel.cachedBlocks(weekDate(day)) ?: Collections.emptyList(), blockId)
-
     override fun onEmptyTimeTap(minutes: Int) = viewModel.openCreate(minutes)
 
-    // Only for a block of the selected day: one arriving or leaving is not to be acted on.
-    override fun onBlockTap(id: Long) {
-        if (viewModel.block(id) != null) viewModel.openActions(id)
+    // A sheet is about the selected day, which the day touched in the week becomes. On the
+    // day only its own blocks are acted on, not one arriving or leaving.
+    private fun selects(block: PlannerBlock): Boolean {
+        if (modeWeek) viewModel.selectDay(block.date)
+        return viewModel.block(block.id) != null
     }
 
-    override fun onBlockRename(id: Long) {
-        if (viewModel.block(id) != null) viewModel.openRename(id)
+    override fun onBlockTap(block: PlannerBlock) {
+        if (selects(block)) viewModel.openActions(block.id)
     }
 
-    override fun onBlockDelete(id: Long) = deleteBlock(id)
+    override fun onBlockRename(block: PlannerBlock) {
+        if (selects(block)) viewModel.openRename(block.id)
+    }
 
-    override fun onBlockMove(id: Long, startMinutes: Int): Boolean = viewModel.moveBlock(id, startMinutes)
+    override fun onBlockDelete(block: PlannerBlock) {
+        if (selects(block)) deleteBlock(block.id)
+    }
 
-    override fun onBlockResize(id: Long, durationMinutes: Int): Boolean = viewModel.resizeBlock(id, durationMinutes)
+    override fun onBlockMove(block: PlannerBlock, date: LocalDate, startMinutes: Int): Boolean =
+        viewModel.moveBlock(block, date, startMinutes)
+
+    override fun onBlockResize(block: PlannerBlock, durationMinutes: Int): Boolean =
+        viewModel.resizeBlock(block, durationMinutes)
 
     override fun canShift(ids: LongArray, deltaMinutes: Int): Boolean = canShift(viewModel.blocks, ids, deltaMinutes)
 
@@ -1055,38 +1134,15 @@ internal open class PlannerScreen(
 
     override fun onShowDay() = viewModel.showWeek(false)
 
-    // A sheet is about the selected day, which the day touched in the week becomes.
     override fun onEmptyTimeTap(day: Int, minutes: Int) {
         viewModel.selectDay(weekDate(day))
         viewModel.openCreate(minutes)
     }
 
-    override fun onBlockTap(block: PlannerBlock) {
-        viewModel.selectDay(block.date)
-        viewModel.openActions(block.id)
-    }
-
-    override fun onBlockRename(block: PlannerBlock) {
-        viewModel.selectDay(block.date)
-        viewModel.openRename(block.id)
-    }
-
-    override fun onBlockDelete(block: PlannerBlock) {
-        viewModel.selectDay(block.date)
-        deleteBlock(block.id)
-    }
-
-    override fun onBlockMove(block: PlannerBlock, day: Int, startMinutes: Int): Boolean =
-        viewModel.moveBlock(block, weekDate(day), startMinutes)
-
-    override fun onBlockResize(block: PlannerBlock, durationMinutes: Int): Boolean =
-        viewModel.resizeBlock(block, durationMinutes)
-
     // The week, scrolling. It opens with its first hour at the top, placed in the layout
     // after it is shown.
-    private inner class WeekScroll(context: Context) : ScrollView(context) {
+    private inner class WeekScroll(context: Context) : PlannerScroll(context) {
         init {
-            isVerticalScrollBarEnabled = false
             defaultFocusHighlightEnabled = false
         }
 
@@ -1103,28 +1159,12 @@ internal open class PlannerScreen(
             super.onScrollChanged(left, top, oldLeft, oldTop)
             week.scrolled()
         }
-
-        // The week is drawn from beneath its dates down and nowhere above: the heading and
-        // the dates stand on the bare paper, at rest and while the week comes and goes. The
-        // margin reaches half a label higher, for the label of the hour it opens at.
-        override fun drawChild(canvas: Canvas, child: View, drawingTime: Long): Boolean {
-            val top = scrollY.toFloat()
-            val edge = top + weekDays.solidBottom
-            val margin = (week.columns.gutter - week.columns.gap).toFloat()
-            canvas.save()
-            canvas.clipOutRect(margin, top, width.toFloat(), edge)
-            canvas.clipOutRect(0f, top, margin, edge - context.dp(7f))
-            val more = super.drawChild(canvas, child, drawingTime)
-            canvas.restore()
-            return more
-        }
     }
 
     // The day, scrolling. It opens with the current time a third of the way down, placed in
     // its first layout so that no frame shows midnight first.
-    private inner class TimelineScroll(context: Context) : ScrollView(context) {
+    private inner class TimelineScroll(context: Context) : PlannerScroll(context) {
         init {
-            isVerticalScrollBarEnabled = false
             // Restored with the activity, as a scroll position should be.
             id = android.R.id.list
             // Keys take the window out of touch mode, where the platform shades whatever
@@ -1152,21 +1192,15 @@ internal open class PlannerScreen(
     // The date heading: the day, with its date beneath when the day is named, over a tint of
     // paper that fades out below. Tapping the text opens the date sheet; the rest lets
     // touches through to the day.
-    private inner class Header(context: Context) : View(context) {
-        private val titlePaint = context.textPaint(HeadlineMedium)
-        private val subtitlePaint = context.textPaint(BodySmall)
+    private inner class Header(context: Context) : ViewGroup(context) {
         private val glaze = Paint()
         private var glazePaper = 0
-        var title = ""
-            private set
-        private var subtitle: String? = null
-        private var titleBlock: TextBlock? = null
-        private var subtitleBlock: TextBlock? = null
-        private var textWidth = -1
-        private val button = Rect()
-        // In its colour from the start: setting it during the first draw would ask for a second.
-        private var pressColour = palette.PrimaryText
-        private val press = ripple(pressColour, roundedRect(-1, context.dp(10f))).also { it.callback = this }
+        private val name = Label(context, HeadlineMedium, palette.PrimaryText, maxLines = 1, ellipsis = true)
+        private val date = Label(context, BodySmall, palette.PrimaryText, maxLines = 1, ellipsis = true)
+        // Over the two, and a little larger. It is what is pressed, focused and read out.
+        private val button = View(context)
+
+        val title: String get() = name.text
 
         // Status bar, text and the padding around it: the heading's solid part.
         var contentHeight = 0
@@ -1179,19 +1213,18 @@ internal open class PlannerScreen(
             set(value) {
                 if (field == value) return
                 field = value
-                glazePaper = 0
                 requestLayout()
                 invalidate()
             }
         var weekContentHeight = 0
             private set
 
-        // How far the name leans after a finger that is carrying the day away.
+        // How far the text leans after a finger that is carrying the day away.
         var lean = 0f
             set(value) {
-                if (field == value) return
                 field = value
-                invalidate()
+                name.translationX = value
+                date.translationX = value
             }
 
         var statusTop = 0
@@ -1202,42 +1235,57 @@ internal open class PlannerScreen(
             }
 
         init {
-            isClickable = true
-            // Its own ripple shows the focus, in the button's shape; the platform's
-            // highlight would shade the whole band.
-            defaultFocusHighlightEnabled = false
-            setOnClickListener { viewModel.openDateJump() }
+            setWillNotDraw(false)
+            clipChildren = false
+            name.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+            date.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+            // Its own ripple shows the focus, in its shape.
+            button.defaultFocusHighlightEnabled = false
+            button.rippleOver(palette.PrimaryText, context.dp(10f))
+            button.setOnClickListener { viewModel.openDateJump() }
+            addView(name)
+            addView(date)
+            addView(button)
         }
 
         fun show(title: String, subtitle: String?) {
-            if (this.title == title && this.subtitle == subtitle) return
-            this.title = title
-            this.subtitle = subtitle
-            textWidth = -1
-            contentDescription = "Jump date, $title"
-            requestLayout()
+            name.text = title
+            date.text = subtitle.orEmpty()
+            button.contentDescription = "Jump date, $title"
+        }
+
+        fun paletteChanged(flipped: Boolean) {
             invalidate()
+            if (!flipped) return
+            name.colour = palette.PrimaryText
+            date.colour = palette.PrimaryText
+            button.rippleOver(palette.PrimaryText, context.dp(10f))
         }
 
         override fun onMeasure(widthSpec: Int, heightSpec: Int) {
             val width = MeasureSpec.getSize(widthSpec)
-            val available = width - context.px(16f) * 2
-            if (textWidth != available) {
-                textWidth = available
-                titleBlock = textBlock(title, titlePaint, 0f, available, maxLines = 1, ellipsis = true)
-                subtitleBlock = subtitle?.let { textBlock(it, subtitlePaint, 0f, available, maxLines = 1, ellipsis = true) }
-            }
-            val first = titleBlock!!
-            val second = subtitleBlock
-            val buttonWidth = max(first.width, second?.width ?: 0) + context.px(16f) * 2
-            val buttonHeight = first.height + (second?.height ?: 0) + context.px(4f) * 2
-            val left = Math.round((width - buttonWidth) / 2f)
-            val top = statusTop + context.px(4f)
-            button.set(left, top, left + buttonWidth, top + buttonHeight)
-            press.bounds = button
-            weekContentHeight = top + first.height + context.px(4f) * 2 + context.px(6f)
-            contentHeight = if (week) weekContentHeight else button.bottom + context.px(14f)
+            val room = MeasureSpec.makeMeasureSpec(width - context.px(16f) * 2, MeasureSpec.AT_MOST)
+            name.measure(room, MeasureSpec.UNSPECIFIED)
+            // With nothing to say it takes no height either.
+            date.measure(room, if (date.text.isEmpty()) MeasureSpec.EXACTLY else MeasureSpec.UNSPECIFIED)
+            val text = statusTop + context.px(4f) * 3 + name.measuredHeight
+            weekContentHeight = text + context.px(6f)
+            contentHeight = if (week) weekContentHeight else text + date.measuredHeight + context.px(14f)
             setMeasuredDimension(width, if (week) contentHeight else contentHeight + context.px(HeaderFadeHeight))
+        }
+
+        override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+            val wide = max(name.measuredWidth, date.measuredWidth)
+            val x = Math.round((right - left - wide) / 2f)
+            val edge = context.px(4f)
+            var y = statusTop + edge * 2
+            for (index in 0..1) {
+                val label = getChildAt(index)
+                val at = x + Math.round((wide - label.measuredWidth) / 2f)
+                label.layout(at, y, at + label.measuredWidth, y + label.measuredHeight)
+                y += label.measuredHeight
+            }
+            button.layout(x - context.px(16f), statusTop + edge, x + wide + context.px(16f), y + edge)
         }
 
         override fun onSizeChanged(width: Int, height: Int, oldWidth: Int, oldHeight: Int) {
@@ -1246,250 +1294,107 @@ internal open class PlannerScreen(
             day.scrolled()
         }
 
+        // Over the week there is no tint and no fade: nothing is drawn behind the heading.
         override fun onDraw(canvas: Canvas) {
-            val colours = palette
-            // Over the week there is no tint and no fade: nothing is drawn behind the heading.
-            if (!week) {
-                if (glazePaper != colours.Paper) {
-                    glazePaper = colours.Paper
-                    // Smootherstep meets the constant tint and the transparent timeline with zero slope.
-                    glaze.shader = LinearGradient(
-                        0f, height - context.dp(HeaderFadeHeight), 0f, height.toFloat(),
-                        IntArray(ScrimSteps + 1) { index ->
-                            val t = index.toFloat() / ScrimSteps
-                            val eased = t * t * t * (t * (t * 6f - 15f) + 10f)
-                            withAlpha(colours.Paper, HeaderTintAlpha * (1f - eased))
-                        },
-                        null,
-                        Shader.TileMode.CLAMP
-                    )
-                }
-                canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), glaze)
-            }
-            val first = titleBlock ?: return
-            val inner = button.width() - context.px(16f) * 2
-            val textTop = button.top + context.px(4f)
-            first.draw(
-                canvas, button.left + context.px(16f) + Math.round((inner - first.width) / 2f) + lean, textTop.toFloat(),
-                colours.PrimaryText
-            )
-            subtitleBlock?.let {
-                it.draw(
-                    canvas, button.left + context.px(16f) + Math.round((inner - it.width) / 2f) + lean,
-                    (textTop + first.height).toFloat(), colours.PrimaryText
+            if (week) return
+            val paper = palette.Paper
+            if (glazePaper != paper) {
+                glazePaper = paper
+                // Smootherstep meets the constant tint and the transparent timeline with zero slope.
+                glaze.shader = LinearGradient(
+                    0f, height - context.dp(HeaderFadeHeight), 0f, height.toFloat(),
+                    IntArray(ScrimSteps + 1) { index ->
+                        val t = index.toFloat() / ScrimSteps
+                        val eased = t * t * t * (t * (t * 6f - 15f) + 10f)
+                        withAlpha(paper, HeaderTintAlpha * (1f - eased))
+                    },
+                    null,
+                    Shader.TileMode.CLAMP
                 )
             }
-            if (pressColour != colours.PrimaryText) {
-                pressColour = colours.PrimaryText
-                press.setColor(rippleColour(pressColour))
-            }
-            press.draw(canvas)
-        }
-
-        override fun onTouchEvent(event: MotionEvent): Boolean {
-            if (event.actionMasked == MotionEvent.ACTION_DOWN && !button.contains(event.x.toInt(), event.y.toInt())) return false
-            return super.onTouchEvent(event)
-        }
-
-        override fun verifyDrawable(who: android.graphics.drawable.Drawable): Boolean = who === press || super.verifyDrawable(who)
-
-        override fun drawableStateChanged() {
-            super.drawableStateChanged()
-            press.state = drawableState
-        }
-
-        override fun drawableHotspotChanged(x: Float, y: Float) {
-            super.drawableHotspotChanged(x, y)
-            press.setHotspot(x, y)
-        }
-
-        override fun jumpDrawablesToCurrentState() {
-            super.jumpDrawablesToCurrentState()
-            press.jumpToCurrentState()
-        }
-
-        // Its place on screen is the text's, not the whole tinted band's.
-        override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
-            super.onInitializeAccessibilityNodeInfo(info)
-            val origin = IntArray(2)
-            getLocationOnScreen(origin)
-            info.setBoundsInScreen(Rect(button).apply { offset(origin[0], origin[1]) })
+            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), glaze)
         }
     }
 
     // One message at a time above the navigation bar: 4s on screen (or what accessibility
-    // services ask for), sprung in and out, and gone the moment Undo is tapped while the
-    // restore runs. One on its way out stays until it has faded.
+    // services ask for). One on its way out stays until it has faded.
     private inner class SnackbarHost(context: Context) : FrameLayout(context) {
-        private var current: PlannerSnackbar? = null
         private var shown: PlannerSnackbar? = null
-        private var shownView: SnackbarView? = null
-        private var undoneId = Long.MIN_VALUE
-        private val timeout = Runnable { shown?.let { viewModel.clearSnackbar(it.id) } }
+        private var shownView: View? = null
+        private val timeout = Runnable { shown?.let { viewModel.clearSnackbar(it) } }
 
         override fun onDetachedFromWindow() {
             removeCallbacks(timeout)
             super.onDetachedFromWindow()
         }
 
-        fun show(snackbar: PlannerSnackbar?) {
-            current = snackbar
-            val next = snackbar?.takeIf { it.id != undoneId }
+        fun show(next: PlannerSnackbar?) {
             if (next === shown) return
             removeCallbacks(timeout)
-            shownView?.leave()
-            shown = next
-            shownView = next?.let { item ->
-                SnackbarView(context, item).also {
-                    addView(it, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-                    it.enter()
-                }
+            shownView?.let {
+                it.accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_NONE
+                spring(it, 0f, 0.8f).withEndAction { removeView(it) }
             }
+            shown = next
+            shownView = null
             if (next == null) return
-            val accessibility = context.getSystemService(AccessibilityManager::class.java)
-            val millis = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                accessibility.getRecommendedTimeoutMillis(
-                    SnackbarMillis,
+            shownView = SnackbarView(context, next).also {
+                addView(it, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+                spring(it, 1f, 1f)
+            }
+            var millis = SnackbarMillis
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                millis = context.getSystemService(AccessibilityManager::class.java).getRecommendedTimeoutMillis(
+                    millis,
                     AccessibilityManager.FLAG_CONTENT_ICONS or AccessibilityManager.FLAG_CONTENT_TEXT or
                         if (next.deletedBlock != null) AccessibilityManager.FLAG_CONTENT_CONTROLS else 0
                 )
-            } else {
-                SnackbarMillis
             }
             postDelayed(timeout, millis.toLong())
         }
 
-        fun paletteChanged() {
-            for (index in 0 until childCount) getChildAt(index).invalidate()
-        }
-
-        private inner class SnackbarView(context: Context, private val item: PlannerSnackbar) :
-            Flow(context, centred = true), Choreographer.FrameCallback {
-            private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-            private val message = Label(
-                context, MessageText, 0, maxLines = 1, ellipsis = true, lineBox = true
-            )
-            private val undo = if (item.deletedBlock != null) {
-                Label(context, MessageText, 0, maxLines = 1, gravity = Gravity.CENTER_VERTICAL, lineBox = true)
-            } else {
-                null
-            }
-            private var entering = true
-            private var startNanos = 0L
-            private var fromAlpha = 0f
-            private var fromScale = 0.8f
-
-            init {
-                setWillNotDraw(false)
-                setPadding(context.px(16f), context.px(12f), context.px(14f), context.px(12f))
-                message.text = item.message
-                addView(message, Cell(0, LayoutParams.WRAP_CONTENT, 1f))
-                if (undo != null) {
-                    undo.text = "Undo"
-                    undo.setPadding(context.px(12f), 0, context.px(12f), 0)
-                    undo.setOnClickListener {
-                        undoneId = item.id
-                        viewModel.undoDelete(item.id)
-                        show(current)
-                    }
-                    addView(undo, Cell(LayoutParams.WRAP_CONTENT, context.px(48f)).apply { leftMargin = context.px(12f) })
-                }
-                alpha = 0f
-                scaleX = 0.8f
-                scaleY = 0.8f
-                accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) accessibilityPaneTitle = "Alert"
-            }
-
-            override fun onDraw(canvas: Canvas) {
-                val colours = palette
-                message.colour = colours.PrimaryText
-                val radius = context.dp(18f)
-                paint.style = Paint.Style.FILL
-                paint.color = colours.Sheet
-                canvas.drawRoundRect(0f, 0f, width.toFloat(), height.toFloat(), radius, radius, paint)
-                val stroke = min(ceil(density), ceil(min(width, height) / 2f))
-                val half = stroke / 2
-                paint.style = Paint.Style.STROKE
-                paint.strokeWidth = stroke
-                paint.color = withAlpha(colours.HourLine, 0.72f)
-                canvas.drawRoundRect(half, half, width - half, height - half, radius - half, radius - half, paint)
-                if (undo != null && undo.background == null) {
-                    undo.colour = colours.Delete
-                    undo.background = roundedRect(withAlpha(colours.Delete, 0.10f), context.dp(11f))
-                    undo.rippleOver(colours.PrimaryText, context.dp(11f))
-                }
-            }
-
-            override fun invalidate() {
-                undo?.background = null
-                super.invalidate()
-            }
-
-            fun enter() = spring(true)
-
-            override fun onDetachedFromWindow() {
-                Choreographer.getInstance().removeFrameCallback(this)
-                super.onDetachedFromWindow()
-            }
-
-            fun leave() {
-                accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_NONE
-                spring(false)
-            }
-
-            private fun spring(entering: Boolean) {
-                this.entering = entering
-                fromAlpha = alpha
-                fromScale = scaleX
-                startNanos = 0L
-                Choreographer.getInstance().removeFrameCallback(this)
-                Choreographer.getInstance().postFrameCallback(this)
-            }
-
-            // Material's snackbar springs: a critically damped fade and a barely
-            // underdamped scale between 0.8 and 1.
-            override fun doFrame(frameNanos: Long) {
-                if (startNanos == 0L) startNanos = frameNanos
-                val seconds = (frameNanos - startNanos) / 1e9f
-                val fade = sprung(seconds, 3800f, 1f)
-                val grow = sprung(seconds, 1400f, 0.9f)
-                val targetAlpha = if (entering) 1f else 0f
-                val targetScale = if (entering) 1f else 0.8f
-                alpha = targetAlpha + (fromAlpha - targetAlpha) * fade
-                val scale = targetScale + (fromScale - targetScale) * grow
-                scaleX = scale
-                scaleY = scale
-                if (abs(fade) > 0.01f || abs(grow) > 0.01f) {
-                    Choreographer.getInstance().postFrameCallback(this)
-                    return
-                }
-                alpha = targetAlpha
-                scaleX = targetScale
-                scaleY = targetScale
-                if (!entering) (parent as? FrameLayout)?.removeView(this)
-            }
-
-            override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
-                super.onInitializeAccessibilityNodeInfo(info)
-                info.isDismissable = true
-                info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_DISMISS)
-            }
-
-            override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean {
-                if (action != AccessibilityNodeInfo.ACTION_DISMISS) return super.performAccessibilityAction(action, arguments)
-                viewModel.clearSnackbar(item.id)
-                return true
-            }
+        // As near as makes no difference to Material's springs for a snackbar: a quick fade and
+        // a slower change of size.
+        private fun spring(view: View, alpha: Float, scale: Float): ViewPropertyAnimator {
+            view.animate().alpha(alpha).setInterpolator(DecelerateInterpolator()).setDuration(100).start()
+            return view.animate().scaleX(scale).scaleY(scale).setDuration(150)
         }
     }
-}
 
-// How far a spring released at rest one unit from its target still is from it.
-private fun sprung(seconds: Float, stiffness: Float, dampingRatio: Float): Float {
-    val natural = sqrt(stiffness)
-    if (dampingRatio >= 1f) return (1f + natural * seconds) * exp(-natural * seconds)
-    val damped = natural * sqrt(1f - dampingRatio * dampingRatio)
-    return exp(-dampingRatio * natural * seconds) *
-        (cos(damped * seconds) + dampingRatio * natural / damped * sin(damped * seconds))
+    private inner class SnackbarView(context: Context, private val item: PlannerSnackbar) : Flow(context) {
+        init {
+            setPadding(context.px(16f), context.px(12f), context.px(14f), context.px(12f))
+            background = context.outlined(palette.Sheet, mix(palette.Sheet, palette.HourLine, 0.72f), 18f)
+            addView(
+                Label(context, MessageText, palette.PrimaryText, maxLines = 1, ellipsis = true, lineBox = true).apply { text = item.message },
+                Cell(0)
+            )
+            if (item.deletedBlock != null) {
+                val undo = Label(context, MessageText, palette.Delete, maxLines = 1, lineBox = true)
+                undo.text = "Undo"
+                undo.setPadding(context.px(12f), 0, context.px(12f), 0)
+                undo.background = roundedRect(withAlpha(palette.Delete, 0.10f), context.dp(11f))
+                undo.rippleOver(palette.PrimaryText, context.dp(11f))
+                undo.setOnClickListener { viewModel.undoDelete(item) }
+                addView(undo, Cell(height = context.px(48f), before = context.px(12f)))
+            }
+            alpha = 0f
+            scaleX = 0.8f
+            scaleY = 0.8f
+            accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) accessibilityPaneTitle = "Alert"
+        }
+
+        override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+            super.onInitializeAccessibilityNodeInfo(info)
+            info.isDismissable = true
+            info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_DISMISS)
+        }
+
+        override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean {
+            if (action != AccessibilityNodeInfo.ACTION_DISMISS) return super.performAccessibilityAction(action, arguments)
+            viewModel.clearSnackbar(item)
+            return true
+        }
+    }
 }
