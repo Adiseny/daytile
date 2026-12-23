@@ -1,3 +1,69 @@
+# Release 1.7.0 — 23 December 2026
+
+The signed APK (version code 20) is 151,138 bytes, 6,274 bytes smaller than v1.6.4 with the
+to-do list in. Its SHA-256 is `75b1d73c7f9d4c9e52935183aef905e35f9732648d960147cb4a496df773c704`.
+The signing certificate, the four reminder permissions and the database schema are unchanged.
+
+## The to-do list
+
+- A to-do is a row of the existing table with no length, on a day the planner never reaches
+  (`TodoDay`). There is no new table, column or index, and planning one moves that row to its day.
+- Its tiles are made as they come within a screen of being seen, so a long list opens about as
+  fast as a short one.
+- The list rests on whole tiles, going to the one nearest to where the platform's own fling would
+  stop. It stops where an hour just put on the day still shows above it: five tiles on 448 x 997 dp.
+- The day comes up only as far as the picked time needs to show above the list, never past its
+  end, and stays there.
+
+## Less code and less work
+
+- The day's grid is drawn as lines from arrays instead of paths, which the renderer turned into
+  shapes again on every frame.
+- The day and the week are one kind of page, and their tiles one kind of tile. A change of day
+  moves one page instead of every tile.
+- A save reads its day once and settles everything from that. Deleting and undoing show at once
+  and save behind; one that cannot be saved is taken back with a message.
+- Side-by-side columns are plain numbers instead of an object per block in a map. 20,000 random
+  days gave the same columns as before.
+- A palette is worked out from its two nearest stops, with no cache to prepare at launch. No colour
+  checked is more than 2 in 255 away.
+- Both chimes are stored at 11,025 Hz instead of 22,050 Hz. Nothing in either is above 1.1 kHz, and
+  recordings of old and new played on Android 8 and 17 show no difference.
+
+## Fixes
+
+- `ScrollView` goes by the last movement it was told of, so a finger or mouse that stopped before
+  it lifted still sent the day on, by 242 px after a stop of 600 ms. It now stays.
+- The text box dropped to 26 px from the bottom behind a closing keyboard and came back up to 72.
+  It now stays clear of the keyboard or the navigation bar, whichever is higher.
+- On Android 8 to 10 the navigation bar's height was read from insets already used up, so it was
+  always zero. It is now asked of the window.
+
+## Measurements
+
+Minified builds on emulators, 1.6.4 and 1.7.0 in turn.
+
+| Operation | 1.6.4 | 1.7.0 |
+| --- | ---: | ---: |
+| Day scroll, render thread per frame (median of 3 rounds) | 6.26 ms | 2.52 ms |
+| Day scroll, main thread per frame | 0.61 ms | 0.55 ms |
+| Cold launch, processor time in all (18 each) | 78.0 ms | 70.1 ms |
+| Cold launch, main thread | 20.7 ms | 22.0 ms |
+| Cold launch, to the first frame | 105.5 ms | 96.5 ms |
+| Main source | 6,966 lines | 6,699 lines |
+
+With 300 to-dos and 60 blocks a day on Android 8, opening the add sheet takes 12.5 ms of the main
+thread, against 20.7 ms with every tile made at once. The first fling through them takes more,
+37 ms against 21 ms, over some 74 frames; the longest is 2.2 ms.
+
+## Verification
+
+All 83 unit tests passed, and all 137 Android tests on both Android 8 and Android 17. Release lint
+reported no errors and 24 warnings. Privacy and shrinking checks passed. An update in place from
+1.6.4 on Android 8 kept a 57,456-task database byte for byte; a task was then deleted and restored,
+and a to-do kept, planned and read back after restarts. Reminders came on the minute. 4,000 random
+events on each version caused no crash. Nothing here was run on a phone.
+
 # Release 1.6.4 — 12 December 2026
 
 The signed APK (version code 19) is 157,412 bytes, 76 bytes smaller than v1.6.3.
@@ -208,7 +274,7 @@ No dependency, database migration, column, index or persistent cache is added.
 - Week navigation compares the arriving month title with the title already displayed.
   An unchanged title stays stationary throughout dragging, cancellation and landing;
   changed months and boundary weeks retain their transition. Day swipes and ticks keep
-  their behavior.
+  their behaviour.
 - Day titles use the height left after reserving the measured time label and resize
   handle, rather than fixed line caps. Five lines display fully when they fit, and
   shorter tiles can show two lines when both the time and handle still have room. The
@@ -229,7 +295,7 @@ On the Android 17 emulator, an alternating comparison of complete repository sav
 504 selected tasks gave medians of **6.98 ms before and 1.76 ms after**, about **4 times
 faster**. Each sample averages ten saves, with five warm-up batches per path and seven
 measured batches; every stored field is checked after each batch. This uses Android's
-in-memory SQLite and includes validation and the transaction, not disk synchronization
+in-memory SQLite and includes validation and the transaction, not disk synchronisation
 or the complete gesture. `GroupShiftPerformanceTest` retains the previous query as the
 reference implementation.
 
@@ -243,7 +309,7 @@ claim that the entire app runs this many times faster.
 | Unsigned release APK | 136,801 bytes | 137,325 bytes |
 | Uncompressed `classes.dex` | 124,208 bytes | 124,732 bytes |
 
-The requested fitting and navigation behavior plus the optimizations cost **524 bytes**
+The requested fitting and navigation behaviour plus the optimisations cost **524 bytes**
 (0.38% of the APK). Dex remains uncompressed, and the release check still rejects any
 remaining Kotlin library class or interface. Per-task storage is unchanged.
 
@@ -257,7 +323,7 @@ hashes and every fixture byte were checked after the comparison.
 ## Verification
 
 - All 77 host unit tests and all 91 Android tests pass on Android 17 and Android 8/API 26.
-  The two requested behavior regressions were first reproduced against the original code.
+  The two requested behaviour regressions were first reproduced against the original code.
   New checks cover stationary month titles in both swipe directions, retained transitions
   at month/year boundaries, and five complete title lines with safe pinned bounds.
   The follow-up audit adds fitting shorter titles, exhaustive comparison with the

@@ -1,4 +1,4 @@
-Daytile is a free offline Android planner. Tap empty time to add a block, hold and drag to move it, or use its lower edge to resize it. Pinch between the day and week. Reminders are optional and off by default.
+Daytile is a free offline Android planner. Tap empty time to add a block, hold and drag to move it, or use its lower edge to resize it. Pinch between the day and week. Keep things with no time yet on a to-do list and put them on the day with a tap. Reminders are optional and off by default.
 
 No account, ads, analytics or internet permission. Your plans are stored on your device, with system backup and device transfer disabled.
 

@@ -1,0 +1,7 @@
+A to-do list above the text box: type something, tap Later, and tap it another time to put it on the day.
+The day and week stay put when you hold still before letting go.
+The text box no longer jumps as the keyboard closes.
+Deleting and undoing show at once.
+Fixed messages and the week's last hour hiding behind the navigation bar on Android 8 to 10.
+Scrolling takes less work and the app is smaller.
+Task storage and permissions are unchanged.

@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.7.0 — 23 December 2026
+
+- A to-do list above the text box. Type something and tap Later to keep it there, then tap it another time to put it on the day at the time you picked. Swipe it sideways to delete it. Undo takes either back. If the list would cover the time you picked, the day moves up to show it.
+- Hold still before letting go and the day or week stays where you left it. It used to slide on.
+- The text box goes down with the keyboard and stops in its place. It used to drop too far and jump back up.
+- Deleting a task and undoing it show at once instead of waiting for the save.
+- Fixed the "Deleted" message and the week's last hour hiding behind the navigation bar on Android 8 to 10.
+- Scrolling a day takes less than half the drawing work per frame, and opening the app about a tenth less processor time (measured on an emulator).
+- The APK is 6,274 bytes smaller than 1.6.4, with the to-do list in. The reminder chimes sound the same.
+- The way tasks are stored and the permissions are unchanged.
+
 ## 1.6.4 — 12 December 2026
 
 - Fixed clipped hour labels and a wrapping current-time badge at larger font sizes in light and dark colours.
